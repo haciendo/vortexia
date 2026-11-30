@@ -28,6 +28,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DEVICE_EVENT_KIND, encryptEventTo, openEvent } from './pairing.js';
+import { nostrWebSocket } from './nostrWebSocket.js';
 
 export const PART_BYTES = 32_000;
 export const MAX_PARTS = 400; // ~9.6 MB of base64 JSON per payload
@@ -89,8 +90,8 @@ export class DeviceRelayLink {
     this.pubkey = getPublicKey(this.secretKey);
     if (!this.pool) {
       const { SimplePool } = await import('nostr-tools');
-      const websocketImplementation = typeof globalThis.WebSocket === 'undefined' ? (await import('ws')).default : undefined;
-      this.pool = new SimplePool({ enablePing: true, enableReconnect: true, ...(websocketImplementation ? { websocketImplementation } : {}) });
+      // Guarded WebSocket: an unreachable relay must not crash the process (see nostrWebSocket.js).
+      this.pool = new SimplePool({ enablePing: true, enableReconnect: true, websocketImplementation: await nostrWebSocket() });
     }
     if (this.pairing) {
       const prev = this.pairing.onEvent;

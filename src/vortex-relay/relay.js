@@ -11,6 +11,7 @@
 // and is the ONLY writer to it — every other environment only reads it.
 // That sidesteps the read-modify-write race a shared multi-writer file
 // would have (see GistRelay.appendMessage).
+import { nostrWebSocket } from './nostrWebSocket.js';
 
 /**
  * @typedef {object} Relay
@@ -291,9 +292,10 @@ export class NostrRelay {
         // goes empty (System@uy-mac on nvm node 20). Hand the pool `ws` —
         // via its constructor: the package's main entry bundles its own
         // pool, so useWebSocketImplementation() from 'nostr-tools/pool'
-        // never reaches this SimplePool.
-        const websocketImplementation = typeof globalThis.WebSocket === 'undefined' ? (await import('ws')).default : undefined;
-        this._pool = new SimplePool(websocketImplementation ? { websocketImplementation } : undefined);
+        // never reaches this SimplePool. nostrWebSocket() also guards
+        // close() so an unreachable relay can't recurse the process to death
+        // (found on ba-win, Node 22's undici WebSocket).
+        this._pool = new SimplePool({ websocketImplementation: await nostrWebSocket() });
         this._pubkey = getPublicKey(this.secretKey);
       })();
     }
