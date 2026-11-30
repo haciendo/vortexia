@@ -35,7 +35,7 @@ test('sendConfirmed rejects on timeout instead of hanging when the publish never
   // mqtt.js's real behavior of silently queuing a QoS-1 publish on a
   // half-dead connection (no error, no ack, ever) without needing an
   // actual dead socket in the test.
-  client.mqttClient = { publish: () => {} };
+  client.mqttClient = { connected: true, publish: () => {} };
 
   await assert.rejects(
     () => client.sendConfirmed('Someone', 'hola', { timeoutMs: 50 }),
@@ -46,7 +46,7 @@ test('sendConfirmed rejects on timeout instead of hanging when the publish never
 test('sendConfirmed rejects immediately if the broker itself errors the publish', async () => {
   const client = new VortexiaClient();
   client.name = 'Ghost';
-  client.mqttClient = { publish: (topic, payload, opts, cb) => cb(new Error('not authorized')) };
+  client.mqttClient = { connected: true, publish: (topic, payload, opts, cb) => cb(new Error('not authorized')) };
 
   await assert.rejects(
     () => client.sendConfirmed('Someone', 'hola', { timeoutMs: 1000 }),

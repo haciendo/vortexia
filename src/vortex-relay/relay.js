@@ -159,9 +159,10 @@ export class GistRelay {
 // relay. Found 2026-11-15: damus (521), nos.lol and nostr.band (handshake
 // timeouts) were all down at once, which silently cut ba-mac off from
 // uy-mac — hence primal and snort as well. VORTEXIA_NOSTR_RELAYS overrides
-// the whole list (comma-separated wss:// URLs).
+// the whole list (comma-separated wss:// URLs). 2026-11-29: nostr.band
+// dropped, it timed out on every publish (measured from ba-mac).
 export const DEFAULT_NOSTR_RELAYS = [
-  'wss://relay.damus.io', 'wss://nos.lol', 'wss://relay.nostr.band',
+  'wss://relay.damus.io', 'wss://nos.lol',
   'wss://relay.primal.net', 'wss://relay.snort.social',
 ];
 
@@ -295,7 +296,11 @@ export class NostrRelay {
         // never reaches this SimplePool. nostrWebSocket() also guards
         // close() so an unreachable relay can't recurse the process to death
         // (found on ba-win, Node 22's undici WebSocket).
-        this._pool = new SimplePool({ websocketImplementation: await nostrWebSocket() });
+        // enablePing: a socket that died silently (NAT idle timeout, sleep)
+        // never fires onclose without it, so the pool keeps the dead relay
+        // and every publish times out ("failed on every relay" by the
+        // thousand while a fresh pool reached 3 of 5 relays, 2026-11-29).
+        this._pool = new SimplePool({ enablePing: true, websocketImplementation: await nostrWebSocket() });
         this._pubkey = getPublicKey(this.secretKey);
       })();
     }
@@ -306,7 +311,8 @@ export class NostrRelay {
     await this._ensure();
     const results = await Promise.allSettled(this._pool.publish(this.relayUrls, event));
     if (!results.some((r) => r.status === 'fulfilled')) {
-      throw new Error(`NostrRelay: publish to ${this.relayUrls.join(', ')} failed on every relay`);
+      const why = results.map((r, i) => `${this.relayUrls[i]}: ${r.reason?.message || r.reason}`).join('; ');
+      throw new Error(`NostrRelay: publish failed on every relay (${why})`);
     }
   }
 

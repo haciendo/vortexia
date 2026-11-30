@@ -233,3 +233,25 @@ test('a publish no relay accepts is retried until one does', async () => {
   await done;
   assert.equal(pool.events.length, 1);
 });
+
+test('publish resolves on the first relay that accepts, and a failing relay sits out its backoff', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vx-dr-bo-'));
+  const calls = [];
+  const pool = {
+    publish: (relays, event) => relays.map((r) => {
+      calls.push(r);
+      if (r === 'wss://dead') return Promise.reject(new Error('connection failed'));
+      if (r === 'wss://slow') return new Promise(() => {}); // never answers
+      return Promise.resolve('ok');
+    }),
+  };
+  const link = new DeviceRelayLink({ gateway: {}, friends: new FriendsStore({ file: path.join(dataDir, 'f.json') }), secretKey: generateSecretKey(), relays: ['wss://dead', 'wss://slow', 'wss://good'], stateFile: path.join(dataDir, 's.json'), pool, logger: {} });
+  const to = getPublicKey(generateSecretKey());
+  // 3 parts, all in flight at once; the slow relay never blocks.
+  await link.publishTo(to, { type: 'http-response', body: 'x'.repeat(PART_BYTES * 2) });
+  assert.equal(calls.filter((r) => r === 'wss://dead').length, 3);
+  calls.length = 0;
+  await link.publishTo(to, { type: 'ack', ok: true });
+  assert.deepEqual(calls, ['wss://slow', 'wss://good']);
+  link.close();
+});

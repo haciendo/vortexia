@@ -32,6 +32,7 @@ import { nostrWebSocket } from './nostrWebSocket.js';
 
 export const PART_BYTES = 32_000;
 export const MAX_PARTS = 400; // ~9.6 MB of base64 JSON per payload
+const RELAY_BACKOFF_MS = 5 * 60_000;
 const MAX_AGE_S = 7 * 24 * 3600;
 const SEEN_CAP = 5000;
 const PART_TTL_MS = 15 * 60_000;
@@ -276,16 +277,44 @@ export class DeviceRelayLink {
 
   /** Seal `payload` (split if needed) to `pubkey` and publish it, retrying while no relay takes it. */
   async publishTo(pubkey, payload) {
-    for (const p of splitPayload(payload)) {
-      await this._publishEvent(await encryptEventTo(this.secretKey, pubkey, p));
-    }
+    // Parts go out in parallel: the receiver joins them in any order, and in
+    // series a 3-part reply cost 3× the slowest relay (measured 9 s).
+    const events = await Promise.all(splitPayload(payload).map((p) => encryptEventTo(this.secretKey, pubkey, p)));
+    await Promise.all(events.map((e) => this._publishEvent(e)));
   }
 
+  /** Relays not in backoff; all of them if every one is (better a slow try than none). */
+  _liveRelays() {
+    const t = this.now();
+    const live = this.relays.filter((r) => !(this._deadUntil?.get(r) > t));
+    return live.length ? live : this.relays;
+  }
+
+  /**
+   * Resolves on the FIRST relay that accepts the event; the others keep
+   * going in the background. A relay that fails (connection refused,
+   * timeout) sits out RELAY_BACKOFF_MS, so one dead relay no longer adds
+   * its timeout to every publish.
+   */
   async _publishEvent(event, attempt = 0) {
     if (this._closed) return false;
-    const results = await Promise.allSettled(this.pool.publish(this.relays, event));
-    if (results.some((r) => r.status === 'fulfilled')) return true;
-    const reasons = results.map((r) => r.reason?.message || String(r.reason)).join('; ');
+    this._deadUntil ??= new Map();
+    const relays = this._liveRelays();
+    const pubs = this.pool.publish(relays, event).map((pr, i) => Promise.resolve(pr).then(
+      (v) => { this._deadUntil.delete(relays[i]); return v; },
+      (err) => {
+        if (!this._deadUntil.has(relays[i])) this.logger.warn?.(`[vortexia] device relay: ${relays[i]} failed (${err?.message || err}); skipping it for ${RELAY_BACKOFF_MS / 60000} min`);
+        this._deadUntil.set(relays[i], this.now() + RELAY_BACKOFF_MS);
+        throw new Error(`${relays[i]}: ${err?.message || err}`);
+      },
+    ));
+    let reasons;
+    try {
+      await Promise.any(pubs);
+      return true;
+    } catch (agg) {
+      reasons = (agg.errors || [agg]).map((e) => e?.message || String(e)).join('; ');
+    }
     if (attempt >= this.retryDelaysMs.length) {
       this.logger.error?.(`[vortexia] device relay: gave up publishing ${event.id.slice(0, 12)} after ${attempt + 1} attempts: ${reasons}`);
       return false;

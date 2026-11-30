@@ -130,6 +130,23 @@ PAIR_ACK {homeEnvName, homePubkey, endpoints}
 - Mac↔Mac pairing uses the same flow with `role: env` (the QR is shown on one
   Mac and scanned with the other's camera, or the `vxpair:` URI is pasted). It
   replaces copying pubkeys by hand.
+- **Typed pairing code, for a phone without a camera** (amended 2026-11-29).
+  `vortexia friends pair --device --code` also shows `host:port` and an
+  8-character code `XXXX-XXXX` (Crockford base32, 40 random bits, not derived
+  from the token). The code has the token's TTL and is single use. The phone
+  calls `GET /device/pair-code/<code>` (no auth; dash and case ignored) and
+  gets `200 {uri: "vxpair:1?…"}`, the same URI as the QR, then pairs exactly
+  as if it had scanned it. Wrong or expired codes get `404`. Rate limit: 5
+  misses per source IP per minute, and 20 misses in total burn the live code,
+  so 40 bits is plenty. Only on direct paths, never over the relay.
+  The catch: this lookup is plain HTTP, so unlike the QR it does **not**
+  authenticate the Mac's pubkey, and anyone on the LAN who sees the request
+  also learns the token. Two rules close that, and they are mandatory in code
+  mode: (1) the phone shows the home's fingerprint (first 8 bytes of
+  sha256(pk), as `XXXX-XXXX-XXXX-XXXX`) and José checks it against the one on
+  the Mac's screen before the phone sends `PAIR_REQUEST`; (2) the Mac's
+  "Accept?" prompt cannot be skipped, and it shows the device's label and
+  fingerprint, which the phone also shows, so a racing impostor is visible.
 - **Revocation** is local and immediate: `revokedAt` is set, the broker
   disconnects any live session with that key, and the relay ignores its
   events. A best-effort signed `UNPAIR` is sent so that the other side forgets
@@ -199,7 +216,9 @@ store-and-forward log on volunteer relays is the wrong place for bulk data.
 - vortexia writes the decrypted file to `data/device-inbox/<envName>/` and
   delivers a notice to the system mailbox `las-device-audio` (a
   deterministic consumer, not an agent session; see "What LAS has to do"):
-  `{type: "device-audio", from: "jose-iphone", path, sha256, durationMs, capturedAt}`.
+  `{type: "device-audio", from: "jose-iphone", path, sha256, durationMs, capturedAt}`,
+  plus `recordingId`, `segment`, `last` when the clip is one segment of a longer
+  recording (§8, "Segmented recordings").
   LAS transcribes it from the local path.
 - **Away from home without Tailscale** (amended 2026-11-17, see §9.1): a
   clip can travel through the relay after all, inline in the `blob` message
@@ -275,6 +294,23 @@ session?}}`. The `device-audio` notice (system mailbox `las-device-audio`) inclu
 a mic dictation (`origin: "human"`), so it renders the same as one from the
 widget mic. There is no target-less clip, because there is no general mic.
 
+**Segmented recordings** (amended 2026-11-29, from the phone client). A long
+recording is cut into ~30 s segments and each segment is its own clip: its
+own sha256, key, PUT (or inline `data`) and `blob` event, so a lost or late
+segment never blocks the others and each one fits the relay path. The `blob`
+event adds three optional fields: `recordingId` (random id, the same for every
+segment), `segment` (0-based index) and `last` (`true` only on the final
+segment). A clip without `recordingId` is a one-segment recording, as before.
+vortexia stays per clip: it acks, stores and notifies each segment on its own,
+and copies the three fields into its `device-audio` notice. **LAS** does the
+grouping: it waits until it holds segment 0 through the one marked `last`,
+with no gaps, then transcribes the recording as one dictation and delivers it
+once, to the `target` of the segments (they must match). Segments are separate
+m4a files, so they are not byte-concatenated: LAS either joins them with a
+real remuxer (ffmpeg concat) or transcribes each in order and joins the text.
+A recording still incomplete after 1 hour is delivered with what arrived,
+marked as partial.
+
 **Why not everything through the proxy:** sends and session addressing are
 vortexia's core, already cover offline queueing, and already work across envs.
 Proxying them to LAS would just route back into vortexia. **Why not reads
@@ -335,6 +371,29 @@ go over Nostr when there is no direct path.
   before or after the PUT. The home only decrypts and delivers once it has
   both. Answers: `201`, or `200` if it already had that clip, which makes a
   re-upload harmless.
+- **Long-poll** (amended 2026-11-29): `GET /device/events?ack=<cursor>&wait=<s>`
+  with `wait` up to 25. When the outbox is empty, the home holds the answer
+  until an item arrives or `wait` runs out (then `{cursor, events: []}`).
+- **Agent voice on the phone** (amended 2026-11-29). When LAS synthesizes an
+  agent's voice (Kokoro) for a device, it calls `POST /device/speak` on the
+  same port: **loopback only, no auth**, JSON `{to?, agent, text, mime
+  ("audio/wav" | "audio/mp4"), durationMs, audio: <base64>}`. `to` is a
+  device envName; without it the clip goes to every active device. It answers
+  `200 {deliveries: [{device, id, seq, sha256}]}`, or `404` if there is no
+  such device. In-process code can call `gateway.pushSpeak(envName | null,
+  bytes, meta)` instead. For each device the home encrypts the clip with a
+  fresh 32-byte key (same body format as a PUT), and queues in that device's
+  outbox `{type: "speak", seq, id, agent, text, sha256, key, mime,
+  durationMs, ts}`, with `sha256` of the plaintext and `key` in base64. The
+  event comes through `GET /device/events` and is pushed live over the relay
+  like any outbox item. The phone fetches **`GET /device/blob/<sha256>`**
+  (NIP-98, `application/octet-stream`, original type in
+  `X-Vortexia-Content-Type`), decrypts and plays it. The clip is deleted when
+  its speak event is acked through the cursor, or after 1 hour. Away from home
+  without a direct path the event still arrives, but the clip cannot be
+  fetched: the phone can show the text and play the clip once it is back on
+  a direct path, if the hour has not passed. In dev mode the GET answers the
+  plaintext audio.
 - **Dev mode:** `VORTEXIA_DEVICE_DEV=1` on the home accepts requests without
   the auth header, and answers `/device/*` GETs in plaintext. It is for a dev
   build only: the home logs a warning on every request, and it only accepts

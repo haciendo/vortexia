@@ -17,7 +17,7 @@ import { startBroker } from '../src/broker.js';
 import { VortexiaClient } from '../src/client.js';
 import { FriendsStore } from '../src/vortex-relay/friends.js';
 import { PairingManager, encryptEventTo, fingerprint } from '../src/vortex-relay/pairing.js';
-import { DeviceGateway, buildHttpAuth, encryptBlob } from '../src/vortex-relay/deviceGateway.js';
+import { DeviceGateway, buildHttpAuth, decryptBlob, encryptBlob } from '../src/vortex-relay/deviceGateway.js';
 
 function nextMessage(port, topic) {
   const c = mqtt.connect(`mqtt://127.0.0.1:${port}`);
@@ -196,4 +196,99 @@ test('a rejected or expired pairing never adds a friend', async () => {
   assert.deepEqual(await pairing.decide(b.sessionId, true), { ok: false, error: 'expired' });
   assert.equal(friends.list().length, 0);
   assert.throws(() => pairing.handleRequest({ pubkey: getPublicKey(dev) }, { type: 'PAIR_REQUEST', token: tokenB, envName: 'phone' }), /unknown or used token/);
+});
+
+test('the gateway reconnects its broker clients after a drop, and a send while down fails loudly', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vx-gw-rc-'));
+  const broker = await startBroker({ persist: false });
+  const friends = new FriendsStore({ file: path.join(dataDir, 'friends.json') });
+  friends.add({ envName: 'phone', pubkey: getPublicKey(generateSecretKey()), role: 'device', label: 'phone' });
+  const errors = [];
+  const gw = new DeviceGateway({ envName: 'ba-mac', secretKey: generateSecretKey(), friends, mqttPort: broker.mqttPort, dataDir, dev: false, logger: { error: (m) => errors.push(m) } });
+  await gw.start();
+  const waitFor = async (cond) => { for (let i = 0; i < 100 && !cond(); i++) await new Promise((r) => setTimeout(r, 50)); assert.ok(cond()); };
+
+  const main = gw.client;
+  const consumer = gw._consumers.get('phone');
+  assert.ok(main.connected && consumer);
+  main.mqttClient.stream.destroy(); // a keepalive timeout looks like this: the socket just dies
+  consumer.mqttClient.stream.destroy();
+  await waitFor(() => !main.connected);
+  assert.throws(() => main.send('someone', 'hi'), /not connected/);
+  await assert.rejects(gw._sendConfirmed('someone', 'hi', {}), (e) => e.status === 503);
+
+  await waitFor(() => gw.client !== main && gw.client.connected);
+  await waitFor(() => gw._consumers.get('phone') && gw._consumers.get('phone') !== consumer && gw._consumers.get('phone').connected);
+  const sub = await nextMessage(broker.mqttPort, 'las/agent/las-device-audio/inbox');
+  await gw._sendConfirmed('las-device-audio', 'after reconnect', { source: 'system' });
+  assert.equal((await sub.message).text, 'after reconnect');
+
+  await gw.close();
+  await broker.close();
+});
+
+test('agent voice clips reach the device, and the outbox long-polls', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vx-gw-speak-'));
+  const broker = await startBroker({ persist: false });
+  const homeSk = generateSecretKey();
+  const homePk = getPublicKey(homeSk);
+  const friends = new FriendsStore({ file: path.join(dataDir, 'friends.json') });
+  const devSk = generateSecretKey();
+  friends.add({ envName: 'jose-iphone', pubkey: getPublicKey(devSk), role: 'device', label: 'iPhone' });
+  const gw = new DeviceGateway({ envName: 'ba-mac', secretKey: homeSk, friends, mqttPort: broker.mqttPort, dataDir, dev: false, logger: {} });
+  await gw.start();
+  gw.attach(broker.wsServer);
+  const base = `http://127.0.0.1:${broker.wsPort}`;
+  const open = (event) => JSON.parse(nip44.decrypt(event.content, nip44.getConversationKey(devSk, homePk)));
+  const signed = async (method, url) => fetch(url, { method, headers: { authorization: await buildHttpAuth(devSk, { url, method }) } });
+
+  try {
+    // Long-poll: an empty outbox holds the request until something arrives.
+    const started = Date.now();
+    const polling = signed('GET', `${base}/device/events?wait=10`);
+    await new Promise((r) => setTimeout(r, 300));
+
+    // LAS hands over a synthesized clip on loopback.
+    const audio = crypto.randomBytes(3000);
+    const sha = crypto.createHash('sha256').update(audio).digest('hex');
+    let r = await fetch(`${base}/device/speak`, { method: 'POST', body: JSON.stringify({ agent: 'Coach', text: 'hola José', mime: 'audio/wav', durationMs: 1500, audio: audio.toString('base64') }) });
+    assert.equal(r.status, 200);
+    const { deliveries } = await r.json();
+    assert.deepEqual(deliveries.map((d) => [d.device, d.sha256]), [['jose-iphone', sha]]);
+
+    r = await polling;
+    assert.ok(Date.now() - started < 5000, 'the long-poll answered as soon as the clip was queued');
+    const box = await r.json();
+    const speak = open(box.events[0]);
+    assert.equal(speak.type, 'speak');
+    assert.equal(speak.agent, 'Coach');
+    assert.equal(speak.text, 'hola José');
+    assert.equal(speak.sha256, sha);
+    assert.equal(speak.mime, 'audio/wav');
+    assert.equal(speak.durationMs, 1500);
+
+    r = await signed('GET', `${base}/device/blob/${sha}`);
+    assert.equal(r.status, 200);
+    const plain = decryptBlob(Buffer.from(await r.arrayBuffer()), Buffer.from(speak.key, 'base64'));
+    assert.deepEqual(plain, audio);
+    assert.equal((await fetch(`${base}/device/blob/${sha}`)).status, 401, 'the clip needs auth');
+
+    // Acking the speak event drops the clip.
+    r = await signed('GET', `${base}/device/events?ack=${box.cursor}`);
+    assert.deepEqual((await r.json()).events, []);
+    assert.equal((await signed('GET', `${base}/device/blob/${sha}`)).status, 404);
+
+    // An empty long-poll times out with an empty answer.
+    const t0 = Date.now();
+    r = await signed('GET', `${base}/device/events?wait=1`);
+    assert.deepEqual((await r.json()).events, []);
+    assert.ok(Date.now() - t0 >= 900);
+
+    // Unknown device → 404.
+    r = await fetch(`${base}/device/speak`, { method: 'POST', body: JSON.stringify({ to: 'nobody', agent: 'Coach', audio: audio.toString('base64') }) });
+    assert.equal(r.status, 404);
+  } finally {
+    await gw.close();
+    await broker.close();
+  }
 });

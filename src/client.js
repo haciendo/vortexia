@@ -90,6 +90,11 @@ export class VortexiaClient extends EventEmitter {
    *   it over (check `sessionState(name)` first if that matters, e.g. a
    *   one-shot poll while a live listener may be running).
    */
+  /** True while the MQTT connection is up (it never comes back by itself: reconnectPeriod 0). */
+  get connected() {
+    return Boolean(this.mqttClient?.connected && !this.mqttClient.disconnecting);
+  }
+
   async register(name, { mailbox = false, presence = true } = {}) {
     this.name = name;
     this.mailbox = mailbox;
@@ -203,6 +208,11 @@ export class VortexiaClient extends EventEmitter {
    */
   send(toName, text, { from = this.name, source = 'agent', retain = false, ...extra } = {}) {
     if (!this.mqttClient) throw new Error('client not registered — call register(name) first');
+    // reconnectPeriod is 0: a publish on a dropped client would sit in
+    // mqtt.js's in-memory queue forever (found live: the device gateway's
+    // client hit a keepalive timeout and silently swallowed every
+    // device-audio notice after it). Fail loudly instead.
+    if (!this.connected) throw new Error(`not connected to the broker (${this.name}) — message to ${toName} not sent`);
     const envelope = { ...buildEnvelope({ from, to: toName, source, text }), ...extra };
     const isBroadcast = toName === 'broadcast';
     const topic = isBroadcast ? BROADCAST_TOPIC : inboxTopic(toName);
@@ -232,6 +242,7 @@ export class VortexiaClient extends EventEmitter {
    */
   sendConfirmed(toName, text, { from = this.name, source = 'agent', timeoutMs = 3000, retain = false, ...extra } = {}) {
     if (!this.mqttClient) throw new Error('client not registered — call register(name) first');
+    if (!this.connected) return Promise.reject(new Error(`not connected to the broker (${this.name}) — message to ${toName} not sent`));
     const envelope = { ...buildEnvelope({ from, to: toName, source, text }), ...extra };
     const isBroadcast = toName === 'broadcast';
     const topic = isBroadcast ? BROADCAST_TOPIC : inboxTopic(toName);
