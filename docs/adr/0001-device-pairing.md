@@ -381,26 +381,10 @@ go over Nostr when there is no direct path.
 - **Long-poll** (amended 2026-11-29): `GET /device/events?ack=<cursor>&wait=<s>`
   with `wait` up to 25. When the outbox is empty, the home holds the answer
   until an item arrives or `wait` runs out (then `{cursor, events: []}`).
-- **Agent voice on the phone** (amended 2026-11-29). When LAS synthesizes an
-  agent's voice (Kokoro) for a device, it calls `POST /device/speak` on the
-  same port: **loopback only, no auth**, JSON `{to?, agent, text, mime
-  ("audio/wav" | "audio/mp4"), durationMs, audio: <base64>}`. `to` is a
-  device envName; without it the clip goes to every active device. It answers
-  `200 {deliveries: [{device, id, seq, sha256}]}`, or `404` if there is no
-  such device. In-process code can call `gateway.pushSpeak(envName | null,
-  bytes, meta)` instead. For each device the home encrypts the clip with a
-  fresh 32-byte key (same body format as a PUT), and queues in that device's
-  outbox `{type: "speak", seq, id, agent, text, sha256, key, mime,
-  durationMs, ts}`, with `sha256` of the plaintext and `key` in base64. The
-  event comes through `GET /device/events` and is pushed live over the relay
-  like any outbox item. The phone fetches **`GET /device/blob/<sha256>`**
-  (NIP-98, `application/octet-stream`, original type in
-  `X-Vortexia-Content-Type`), decrypts and plays it. The clip is deleted when
-  its speak event is acked through the cursor, or after 1 hour. Away from home
-  without a direct path the event still arrives, but the clip cannot be
-  fetched: the phone can show the text and play the clip once it is back on
-  a direct path, if the hour has not passed. In dev mode the GET answers the
-  plaintext audio.
+- **Agent voice on the phone**: a `POST /device/speak` / `GET
+  /device/blob/<sha>` / outbox `speak` design was built on 2026-11-29 and
+  removed the same day without ever being used. The phone plays agent voices
+  through the `GET /device/*` proxy, which LAS serves.
 - **Dev mode:** `VORTEXIA_DEVICE_DEV=1` on the home accepts requests without
   the auth header, and answers `/device/*` GETs in plaintext. It is for a dev
   build only: the home logs a warning on every request, and it only accepts

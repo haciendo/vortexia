@@ -6,8 +6,6 @@
 //   GET  /device/pair/<id>       pairing status for a requester (no auth: the reply is encrypted)
 //   GET  /device/<path>          proxied to LAS at 127.0.0.1:8700/device/<path>, body NIP-44 encrypted
 //   PUT  /device/blob/<sha256>   an AES-256-GCM encrypted clip (its key comes in a `blob` event)
-//   GET  /device/blob/<sha256>   an encrypted agent voice clip (its key comes in a `speak` event)
-//   POST /device/speak           loopback only, no auth: LAS hands over a synthesized clip
 //
 // GET /device/events also takes `wait=<s>` (≤ 25): long-poll until an item
 // arrives when the outbox is empty.
@@ -32,7 +30,6 @@ const MAX_EVENT_BYTES = 256 * 1024;
 const MAX_BLOB_BYTES = 64 * 1024 * 1024;
 const HEX64 = /^[0-9a-f]{64}$/;
 const MAX_WAIT_S = 25;
-const SPEAK_TTL_MS = 60 * 60 * 1000;
 const EXT = { 'audio/mp4': 'm4a', 'audio/m4a': 'm4a', 'audio/x-m4a': 'm4a', 'audio/aac': 'aac', 'audio/mpeg': 'mp3', 'audio/wav': 'wav', 'audio/webm': 'webm', 'audio/ogg': 'ogg' };
 
 export function isPrivateAddress(address) {
@@ -112,7 +109,6 @@ export class DeviceGateway {
     this._seenAuth = new Map();
     this._consumers = new Map(); // device envName → VortexiaClient (mailbox consumer)
     this._waiters = new Map(); // device envName → Set<() => void> (long-polls)
-    this.speakDir = path.join(dataDir, 'device-speak');
     this.client = null;
     /** (deviceEnvName, messagePayload) → void: set by the relay link to push outbox items live. */
     this.onOutbox = null;
@@ -123,9 +119,6 @@ export class DeviceGateway {
     this._retry = new Map(); // what → { timer, ms }
     await this._connectMain();
     for (const f of this.friends.active().filter((x) => x.role === 'device')) await this._ensureConsumer(f.envName).catch(() => this._scheduleRetry(`consumer:${f.envName}`, () => this._ensureConsumer(f.envName)));
-    this._sweepSpeak();
-    this._sweepTimer = setInterval(() => this._sweepSpeak(), 5 * 60 * 1000);
-    this._sweepTimer.unref?.();
     if (this.dev) this.logger.warn?.('[vortexia] device gateway DEV MODE: no auth, no encryption, private sources only (VORTEXIA_DEVICE_DEV)');
     return this;
   }
@@ -182,7 +175,6 @@ export class DeviceGateway {
   }
 
   async close() {
-    clearInterval(this._sweepTimer);
     for (const set of this._waiters.values()) for (const wake of set) wake();
     this._stopping = true;
     for (const st of this._retry?.values() || []) clearTimeout(st.timer);
@@ -198,15 +190,6 @@ export class DeviceGateway {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const p = url.pathname;
 
-    if (req.method === 'POST' && p === '/device/speak') {
-      if (!isLoopback(String(address || '').replace(/^::ffff:/, ''))) throw new HttpError(403, '/device/speak is loopback only');
-      const body = await readBody(req, MAX_BLOB_BYTES * 2);
-      let q;
-      try { q = JSON.parse(body.toString()); } catch { throw new HttpError(400, 'body is not JSON'); }
-      if (typeof q?.audio !== 'string' || !q.audio) throw new HttpError(400, 'speak needs audio (base64)');
-      return this._json(res, 200, { deliveries: this.pushSpeak(q.to || null, Buffer.from(q.audio, 'base64'), q) });
-    }
-
     const pair = /^\/device\/pair\/([\w-]+)$/.exec(p);
     if (req.method === 'GET' && pair) return this._pairStatus(res, pair[1]);
 
@@ -219,10 +202,6 @@ export class DeviceGateway {
       const body = await readBody(req, MAX_BLOB_BYTES);
       const device = await this._authenticate(req, url, body);
       return this._putBlob(res, device, blob[1], body, url);
-    }
-    if (req.method === 'GET' && blob) {
-      const device = await this._authenticate(req, url, null);
-      return this._getSpeakBlob(res, device, blob[1]);
     }
     if (req.method === 'GET' && p === '/device/events') {
       const device = await this._authenticate(req, url, null);
@@ -523,7 +502,7 @@ export class DeviceGateway {
     }
   }
 
-  /** Append one item ({envelope} or {speak}) to a device's outbox, push it live, wake long-polls. */
+  /** Append one item ({envelope}) to a device's outbox, push it live, wake long-polls. */
   _appendOutbox(envName, item) {
     const box = this._readOutbox(envName);
     box.seq += 1;
@@ -541,20 +520,15 @@ export class DeviceGateway {
   ackOutbox(envName, ack) {
     const box = this._readOutbox(envName);
     if (Number.isFinite(ack) && ack > 0) {
-      const dropped = box.items.filter((i) => i.seq <= ack);
       box.items = box.items.filter((i) => i.seq > ack);
       fs.mkdirSync(this.outboxDir, { recursive: true });
       writeAtomic(this._outboxFile(envName), JSON.stringify(box), 0o600);
-      // A voice clip goes once its speak event is acked (and nothing left still points at it).
-      const kept = new Set(box.items.filter((i) => i.speak).map((i) => i.speak.sha256));
-      for (const i of dropped) if (i.speak && !kept.has(i.speak.sha256)) this._dropSpeak(envName, i.speak.sha256);
     }
     return box;
   }
 
   /** The payload a device receives for one outbox item (same on HTTP and relay). */
   outboxPayload(item) {
-    if (item.speak) return { type: 'speak', seq: item.seq, ...item.speak };
     const { from, text, ts, id, kind, source } = item.envelope;
     return { type: 'message', seq: item.seq, id, from, text, ts, kind: kind || 'message', source };
   }
@@ -587,88 +561,6 @@ export class DeviceGateway {
       set.add(done);
       req.on('close', done);
     });
-  }
-
-  // ── voice: agent clips to the device ─────────────────────────────────
-
-  _speakFiles(envName, sha) {
-    const dir = path.join(this.speakDir, envName);
-    return { dir, bin: path.join(dir, `${sha}.bin`), meta: path.join(dir, `${sha}.json`) };
-  }
-
-  _dropSpeak(envName, sha) {
-    const f = this._speakFiles(envName, sha);
-    fs.rmSync(f.bin, { force: true });
-    fs.rmSync(f.meta, { force: true });
-  }
-
-  _sweepSpeak() {
-    let envs = [];
-    try { envs = fs.readdirSync(this.speakDir); } catch { return; }
-    for (const env of envs) {
-      let files = [];
-      try { files = fs.readdirSync(path.join(this.speakDir, env)); } catch { continue; }
-      for (const f of files.filter((x) => x.endsWith('.json'))) {
-        const sha = f.slice(0, -5);
-        let meta = null;
-        try { meta = JSON.parse(fs.readFileSync(path.join(this.speakDir, env, f), 'utf8')); } catch { /* broken: drop */ }
-        if (!meta || meta.expiresAt < Date.now()) this._dropSpeak(env, sha);
-      }
-    }
-  }
-
-  /**
-   * A synthesized agent clip for one device (or every active device when
-   * envName is null): encrypt it (AES-256-GCM, fresh key), keep it for
-   * GET /device/blob/<sha256> for an hour, and queue
-   * {type:'speak', id, agent, text, sha256, key, mime, durationMs, ts}.
-   * Returns [{device, id, seq, sha256}].
-   */
-  pushSpeak(envName, audio, { agent, text = '', mime = 'audio/wav', durationMs = null } = {}) {
-    if (!Buffer.isBuffer(audio) || !audio.length) throw new HttpError(400, 'speak needs audio bytes');
-    if (audio.length > MAX_BLOB_BYTES) throw new HttpError(413, 'clip too large');
-    if (!agent || typeof agent !== 'string') throw new HttpError(400, 'speak needs agent');
-    const devices = this.friends.active().filter((f) => f.role === 'device' && (!envName || f.envName === envName));
-    // Dev mode may target a device that never paired (the dev identity).
-    const targets = devices.length ? devices.map((d) => d.envName) : (this.dev && envName ? [envName] : []);
-    if (!targets.length) throw new HttpError(404, envName ? `no active device ${envName}` : 'no active devices');
-    const sha = sha256hex(audio);
-    const out = [];
-    for (const env of targets) {
-      const f = this._speakFiles(env, sha);
-      let key;
-      // The same clip again for the same device reuses its key, so an older
-      // speak event that is still queued keeps decrypting.
-      try { key = Buffer.from(JSON.parse(fs.readFileSync(f.meta, 'utf8')).key, 'base64'); } catch { key = null; }
-      if (!key || !fs.existsSync(f.bin)) {
-        key = crypto.randomBytes(32);
-        writeAtomic(f.bin, encryptBlob(audio, key), 0o600);
-      }
-      writeAtomic(f.meta, JSON.stringify({ key: key.toString('base64'), mime, expiresAt: Date.now() + SPEAK_TTL_MS }), 0o600);
-      const speak = {
-        id: crypto.randomUUID(), agent, text: String(text), sha256: sha, key: key.toString('base64'),
-        mime, durationMs: Number.isFinite(Number(durationMs)) && durationMs !== null ? Number(durationMs) : null, ts: Date.now(),
-      };
-      const item = this._appendOutbox(env, { speak });
-      out.push({ device: env, id: speak.id, seq: item.seq, sha256: sha });
-    }
-    this.logger.info?.(`[vortexia] device gateway: voice ${sha.slice(0, 12)} from ${agent} → ${targets.join(', ')}`);
-    return out;
-  }
-
-  _getSpeakBlob(res, device, sha) {
-    const f = this._speakFiles(device.envName, sha);
-    let meta;
-    try { meta = JSON.parse(fs.readFileSync(f.meta, 'utf8')); } catch { throw new HttpError(404, 'no such clip'); }
-    if (meta.expiresAt < Date.now() || !fs.existsSync(f.bin)) { this._dropSpeak(device.envName, sha); throw new HttpError(404, 'no such clip'); }
-    const body = fs.readFileSync(f.bin);
-    if (device.dev) {
-      res.writeHead(200, { 'content-type': meta.mime || 'application/octet-stream' });
-      res.end(decryptBlob(body, Buffer.from(meta.key, 'base64')));
-      return;
-    }
-    res.writeHead(200, { 'content-type': 'application/octet-stream', 'x-vortexia-content-type': meta.mime || '' });
-    res.end(body);
   }
 }
 
