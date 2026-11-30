@@ -33,6 +33,29 @@ export function parsePeersEnv(value = '') {
     .filter((p) => p && p.envName && HEX_PUBKEY.test(p.pubkey));
 }
 
+/**
+ * One-line friend code for copy-paste (WhatsApp, chat): `vxfriend:<envName>:<pubkeyHex>`.
+ * It carries no secret — only who you are — and pairing is mutual: each
+ * side adds the other's code.
+ */
+export const FRIEND_CODE_PREFIX = 'vxfriend:';
+
+export function formatFriendCode(envName, pubkey) {
+  if (!envName || /[\s/@,:#+]/.test(envName)) throw new Error(`invalid envName "${envName}"`);
+  const pk = String(pubkey || '').toLowerCase();
+  if (!HEX_PUBKEY.test(pk)) throw new Error('pubkey must be 64 hex characters');
+  return `${FRIEND_CODE_PREFIX}${envName}:${pk}`;
+}
+
+/** Parse a friend code, tolerating what chat apps wrap around it (quotes, backticks, *bold*, spaces, line breaks). Returns {envName, pubkey} or null. */
+export function parseFriendCode(text) {
+  const re = /vxfriend:([^\s:`'"*]+):([0-9a-fA-F]{64})(?![0-9a-fA-F])/;
+  const raw = String(text || '');
+  // Second try without whitespace, for a code a chat app broke across lines.
+  const m = re.exec(raw) || re.exec(raw.replace(/\s+/g, ''));
+  return m ? { envName: m[1], pubkey: m[2].toLowerCase() } : null;
+}
+
 export class FriendsStore {
   /**
    * @param {object} opts

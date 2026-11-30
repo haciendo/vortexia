@@ -55,7 +55,7 @@ export class VortexRelayBridge {
    *   whatever syncDirectory() pulls from the relay). Optional if
    *   opts.envNames is given — the live merge covers the same ground for
    *   real (N-environment, no hand-maintained array) deployments.
-   * @param {string[]} [opts.envNames] - every environment expected to
+   * @param {string[]|(() => string[])} [opts.envNames] - every environment expected to
    *   publish its own directory file on the relay (this one included);
    *   enables syncDirectory()/startDirectorySync() for exact-name
    *   (VORTEX_RELAY_DIRECT_KIND) resolution across N environments.
@@ -73,13 +73,24 @@ export class VortexRelayBridge {
    * are kept across restarts — see _pollOnce. Without it the seen-set lives
    * in memory only (tests).
    */
+  get envNames() {
+    return typeof this._envNames === 'function' ? this._envNames() : this._envNames;
+  }
+
+  set envNames(value) {
+    this._envNames = value;
+  }
+
   constructor({ envName, relay, directory = [], envNames, matchOpts = {}, transportPins = {}, seenFile = null, directCredentialsFor = null }) {
     // Signs this environment in to a LAN peer's broker (auth.js); null = no credentials.
     this.directCredentialsFor = directCredentialsFor;
     this.envName = envName;
     this.relay = relay;
     this.directory = directory;
-    this.envNames = envNames ?? [envName];
+    // An array, or a function re-read on every use: index.js passes one that
+    // adds every active `env` friend, so `vortexia friends add` is enough to
+    // reach a new environment, no VORTEXIA_RELAY_ENV_NAMES edit, no restart.
+    this._envNames = envNames ?? [envName];
     this.matchOpts = matchOpts;
     this.transportPins = transportPins;
     this.localClient = null;

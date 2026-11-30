@@ -12,12 +12,13 @@ import { VortexRelayBridge } from './vortex-relay/bridge.js';
 import { GistRelay, NostrRelay, MultiRelay, nostrRelaysFromEnv } from './vortex-relay/relay.js';
 import { discoverLocalRoster } from './vortex-relay/localRoster.js';
 import { LanDiscovery } from './vortex-relay/lanDiscovery.js';
-import { FriendsStore, parsePeersEnv, FRIENDS_TOPIC } from './vortex-relay/friends.js';
+import { FriendsStore, parsePeersEnv, FRIENDS_TOPIC, formatFriendCode, parseFriendCode, FRIEND_CODE_PREFIX } from './vortex-relay/friends.js';
 import { startFriendsControl } from './vortex-relay/control.js';
 import { PairingManager } from './vortex-relay/pairing.js';
 import { DeviceGateway } from './vortex-relay/deviceGateway.js';
 import { DeviceRelayLink } from './vortex-relay/deviceRelay.js';
 import os from 'node:os';
+import { getPublicKey } from 'nostr-tools';
 
 // Where a paired device can reach this env directly: private IPv4s (LAN) and
 // Tailscale's 100.64/10, with the WS port that serves the device gateway.
@@ -149,9 +150,14 @@ async function startVortexRelay(mqttPort, wsPort, wsServer = null) {
     return null;
   }
 
-  const envNames = (process.env.VORTEXIA_RELAY_ENV_NAMES || envName)
+  const configuredEnvNames = (process.env.VORTEXIA_RELAY_ENV_NAMES || envName)
     .split(',').map((s) => s.trim()).filter(Boolean);
-  if (!envNames.includes(envName)) envNames.push(envName);
+  if (!configuredEnvNames.includes(envName)) configuredEnvNames.push(envName);
+  // Live: every active `env` friend counts too (the store re-reads
+  // friends.json on change), so `vortexia friends add` alone reaches a new
+  // environment — no .env edit, no restart.
+  const envFriends = openFriendsStore();
+  const envNames = () => [...new Set([...configuredEnvNames, ...envFriends.active().filter((f) => f.role === 'env').map((f) => f.envName)])];
 
   // Order here is MultiRelay's chain priority for appendMessage (see
   // relay.js) — cheapest/most-reliable first. Nostr has no shared-token
@@ -269,7 +275,7 @@ async function startVortexRelay(mqttPort, wsPort, wsServer = null) {
     }).start();
   }
 
-  logger.info(`[vortexia] vortex-relay enabled: env=${envName}, envNames=[${envNames.join(', ')}], local roster=${roster.length} agent(s)`);
+  logger.info(`[vortexia] vortex-relay enabled: env=${envName}, envNames=[${envNames().join(', ')}], local roster=${roster.length} agent(s)`);
   return { bridge, gateway, stopGateway, lan };
 }
 
@@ -432,13 +438,29 @@ function cmdFriends(args) {
         }
         return;
       }
+      case 'code': {
+        // My own one-line code, to send to whoever should add me.
+        const env = process.env.VORTEXIA_ENV_NAME;
+        const sk = process.env.VORTEXIA_NOSTR_SECRET_KEY;
+        if (!env || !sk) throw new Error('need VORTEXIA_ENV_NAME and VORTEXIA_NOSTR_SECRET_KEY (vortexia.env) to print a friend code');
+        console.log(formatFriendCode(env, getPublicKey(Buffer.from(sk, 'hex'))));
+        return;
+      }
       case 'add': {
         const isDevice = rest.includes('--device');
         if (isDevice) rest.splice(rest.indexOf('--device'), 1);
         const label = flag('--label');
-        const [envName, pubkey] = rest;
+        // `add <vxfriend:…>` (the whole pasted code, even split across
+        // arguments by the shell) or the long form `add <envName> <pubkeyHex>`.
+        const joined = rest.join(' ');
+        const code = joined.includes(FRIEND_CODE_PREFIX) ? parseFriendCode(joined) : null;
+        if (joined.includes(FRIEND_CODE_PREFIX) && !code) throw new Error(`not a valid friend code (expected ${FRIEND_CODE_PREFIX}<envName>:<64 hex pubkey>)`);
+        const [envName, pubkey] = code ? [code.envName, code.pubkey] : rest;
+        const sk = process.env.VORTEXIA_NOSTR_SECRET_KEY;
+        if (sk && String(pubkey).toLowerCase() === getPublicKey(Buffer.from(sk, 'hex'))) throw new Error('that is your own code — send it to the other machine, and paste theirs here');
+        if (envName === process.env.VORTEXIA_ENV_NAME) throw new Error(`"${envName}" is this environment's own name`);
         const f = store.add({ envName, pubkey, role: isDevice ? 'device' : 'env', label });
-        console.log(`Paired ${f.envName} (${f.role}).`);
+        console.log(`Paired ${f.envName} (${f.role}).${f.role === 'env' ? ' The running vortexia picks it up by itself. For it to reach you back, the other side adds your code: vortexia friends code' : ''}`);
         return;
       }
       case 'revoke': {
@@ -454,7 +476,7 @@ function cmdFriends(args) {
         return;
       }
       default:
-        throw new Error('usage: vortexia friends [list|add <envName> <pubkeyHex> [--device] [--label "…"]|revoke <envName>|rename <envName> <label>]');
+        throw new Error('usage: vortexia friends [list|code|add <vxfriend:…code> | add <envName> <pubkeyHex> [--device] [--label "…"]|revoke <envName>|rename <envName> <label>]');
     }
   } catch (err) {
     console.error(`vortexia: ${err.message}`);

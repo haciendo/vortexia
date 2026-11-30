@@ -91,6 +91,13 @@ with no Keychain/DPAPI dependency, so it is identical on macOS, Linux and Window
   tick" approach the roster already uses), so pairing and revoking need no
   restart.
 - CLI: `vortexia friends list | pair [--device] | revoke <envName> | rename`.
+- **Friend code** (amended 2026-11-29): `vortexia friends code` prints a
+  one-line `vxfriend:<envName>:<pubkeyHex>` to send over chat (WhatsApp), and
+  `vortexia friends add <code>` adds it as an `env` friend. It carries no
+  secret, so trust is whatever the chat channel gives; each side adds the
+  other's code. Every active `env` friend also joins the bridge's envNames
+  live, so `VORTEXIA_RELAY_ENV_NAMES` and a restart are no longer needed.
+  LAS wraps it as `las pair`.
 
 ### 3. Pairing protocol (QR, single-use token, mutual)
 
