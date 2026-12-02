@@ -17,6 +17,7 @@ import { startFriendsControl } from './vortex-relay/control.js';
 import { PairingManager } from './vortex-relay/pairing.js';
 import { DeviceGateway } from './vortex-relay/deviceGateway.js';
 import { DeviceRelayLink } from './vortex-relay/deviceRelay.js';
+import { EnvSignals } from './vortex-relay/envSignal.js';
 import os from 'node:os';
 import { getPublicKey } from 'nostr-tools';
 
@@ -274,6 +275,14 @@ async function startVortexRelay(mqttPort, wsPort, wsServer = null) {
       stateFile: path.join(defaultDataDir(), 'device-relay-state.json'), logger,
     }).start();
   }
+
+  // Machine-to-machine signals (mic-hold, …): LAN direct, Nostr ephemeral as backup.
+  await new EnvSignals({
+    envName, mqttPort, friends: friendsStore, logger,
+    directFor: (env) => bridge._directTransports.get(env) ?? null,
+    secretKey: nostrSecretHex ? Buffer.from(nostrSecretHex, 'hex') : null,
+    relays: nostrRelay ? nostrRelay.relayUrls : nostrRelaysFromEnv(),
+  }).start().catch((err) => logger.warn(`[vortexia] env signals unavailable: ${err.message}`));
 
   logger.info(`[vortexia] vortex-relay enabled: env=${envName}, envNames=[${envNames().join(', ')}], local roster=${roster.length} agent(s)`);
   return { bridge, gateway, stopGateway, lan };

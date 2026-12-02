@@ -263,6 +263,28 @@ changes apply without a restart. A key-free view is retained on
   stays listed so a UI can show it, and so a seed can never re-trust it.
 - Published only while vortex-relay is enabled here.
 
+## Env signals (machine to machine)
+
+A small JSON object from this environment to a paired one, with no agent and
+no mailbox. Its first use is `mic-hold`, so the Macs in the room go quiet
+while José dictates on one of them. It is fire-and-forget: QoS 0, never
+retained, no retries. The sender renews the signal (LAS does it every 10 s)
+and the receiver lets it expire (LAS uses 30 s).
+
+| Topic (local broker, loopback only) | Direction | Payload |
+|---|---|---|
+| `vortexia/env-signal/send` | LAS → vortexia | `{"to": "<envName>", "signal": {...}}` |
+| `vortexia/env-signal/recv` | vortexia → LAS | `{"from": "<envName>", "signal": {...}, "ts": ms}` |
+
+`to` must be an active `env` friend, and the payload is capped at 2 KB.
+vortexia uses the LAN direct connection when it has one: it publishes
+`vortex-relay/env-signal/in/<ownEnv>` on the peer's broker, which only
+accepts that from the friend signed in under that envName. Otherwise the
+signal goes as an ephemeral Nostr event (kind 27879, which relays never
+store), NIP-44 encrypted and p-tagged to the friend. The receiver drops
+anything from a non-friend, and anything older than 30 s. See
+`src/vortex-relay/envSignal.js`.
+
 ## Connecting
 
 - TCP MQTT listener: for `las`/Python (`paho-mqtt`) clients and anything

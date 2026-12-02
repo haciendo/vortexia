@@ -91,6 +91,12 @@ export async function startBroker({
       if (authenticator && packet.topic.startsWith('vortexia/') && !authenticator.allowsControl(client)) {
         return cb(new Error('vortexia/* topics are loopback-only'));
       }
+      // A peer's env signal (envSignal.js) must come from the env it names:
+      // a signed-in friend can only publish under its own envName.
+      if (packet.topic.startsWith('vortex-relay/env-signal/in/') && client?.vxFriend
+        && packet.topic.slice('vortex-relay/env-signal/in/'.length) !== client.vxFriend.envName) {
+        return cb(new Error('env signal must carry the sender\'s own envName'));
+      }
       const agentName = parseInboxTopic(packet.topic);
       if (!agentName) return cb(null);
       persistence.ensureMailbox(agentName, (err, created) => {
