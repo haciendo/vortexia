@@ -36,7 +36,7 @@ export class DirectMqttTransport {
   name = 'lan-direct';
 
   constructor({
-    envName, host, mqttPort, ClientImpl = VortexiaClient, credentialsFor = null,
+    envName, host, mqttPort, ClientImpl = VortexiaClient, credentialsFor = null, rehost = null,
     reconnectBaseMs = DEFAULT_RECONNECT_BASE_MS, reconnectMaxMs = DEFAULT_RECONNECT_MAX_MS,
   }) {
     if (!envName || !host || !mqttPort) throw new Error('DirectMqttTransport requires envName, host, and mqttPort');
@@ -47,6 +47,11 @@ export class DirectMqttTransport {
     // (envName) => Promise<{username, password}>: signs in to the peer's
     // broker as this environment's friend (auth.js).
     this._credentialsFor = credentialsFor;
+    // async () => {host, mqttPort} | null: a fresh mDNS lookup of the peer.
+    // A peer that changed IP (DHCP) keeps its mDNS service up, so no new
+    // 'up' event ever arrives — reconnecting to the address seen at
+    // discovery would retry a dead host forever (2026-12-04, uy-mac .11 → .24).
+    this._rehost = rehost;
     this._reconnectBaseMs = reconnectBaseMs;
     this._reconnectMaxMs = reconnectMaxMs;
     this._reconnectAttempts = 0;
@@ -96,10 +101,26 @@ export class DirectMqttTransport {
     this._reconnectAttempts++;
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
-      this.connect().catch(() => this._scheduleReconnect());
+      this._refreshHost()
+        .then(() => this.connect())
+        .catch(() => this._scheduleReconnect());
     }, delay);
     // Don't hold the process open just to retry a background reconnect.
     this._reconnectTimer.unref?.();
+  }
+
+  async _refreshHost() {
+    if (!this._rehost) return;
+    try {
+      const fresh = await this._rehost();
+      if (fresh?.host && (fresh.host !== this.host || (fresh.mqttPort && fresh.mqttPort !== this.mqttPort))) {
+        console.log(`[vortex-relay] ${this.envName} moved: ${this.host}:${this.mqttPort} → ${fresh.host}:${fresh.mqttPort || this.mqttPort}`);
+        this.host = fresh.host;
+        if (fresh.mqttPort) this.mqttPort = fresh.mqttPort;
+      }
+    } catch {
+      // Lookup failed: retry the old address, look again next time.
+    }
   }
 
   /**

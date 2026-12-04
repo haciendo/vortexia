@@ -74,8 +74,9 @@ test('without a LAN path the signal goes as an encrypted ephemeral Nostr event',
   const subs = [];
   const published = [];
   const pool = {
-    subscribeMany: (relays, filters, { onevent }) => { const s = { filters, onevent }; subs.push(s); return { close() {} }; },
-    publish: (relays, e) => { published.push(e); for (const s of subs) if (s.filters.some((f) => matchFilter(f, e))) s.onevent(e); return relays.map(() => Promise.resolve('ok')); },
+    // Same signature as nostr-tools' SimplePool: ONE filter object.
+    subscribeMany: (relays, filter, { onevent }) => { assert.ok(!Array.isArray(filter), 'subscribeMany takes a single filter'); const s = { filter, onevent }; subs.push(s); return { close() {} }; },
+    publish: (relays, e) => { published.push(e); for (const s of subs) if (matchFilter(s.filter, e)) s.onevent(e); return relays.map(() => Promise.resolve('ok')); },
   };
   const a = await startBroker({ persist: false, ...ports() });
   const b = await startBroker({ persist: false, ...ports() });
@@ -83,7 +84,7 @@ test('without a LAN path the signal goes as an encrypted ephemeral Nostr event',
   const sigB = await new EnvSignals({ envName: 'mac-b', mqttPort: b.mqttPort, friends: store(dir, 'b', 'mac-a', getPublicKey(skA)), secretKey: skB, relays: ['wss://r'], pool, logger: {} }).start();
   const lasB = await las(b.mqttPort);
   try {
-    assert.equal(await sigA.send('mac-b', { type: 'mic-hold', holding: false }), 'nostr');
+    assert.deepEqual(await sigA.send('mac-b', { type: 'mic-hold', holding: false }), ['nostr']);
     await until(() => lasB.got.length === 1);
     assert.deepEqual(lasB.got[0].signal, { type: 'mic-hold', holding: false });
     assert.equal(lasB.got[0].from, 'mac-a');
@@ -97,5 +98,51 @@ test('without a LAN path the signal goes as an encrypted ephemeral Nostr event',
     lasB.c.end(true);
     await sigA.close(); await sigB.close();
     await a.close(); await b.close();
+  }
+});
+
+test('a send goes over LAN and Nostr both, and LAS on the other side gets it once', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vx-sig-both-'));
+  const subs = [];
+  const pool = {
+    subscribeMany: (relays, filter, { onevent }) => { subs.push({ filter, onevent }); return { close() {} }; },
+    publish: (relays, e) => { setTimeout(() => { for (const s of subs) if (matchFilter(s.filter, e)) s.onevent(e); }, 50); return relays.map(() => Promise.resolve('ok')); },
+  };
+  const a = await startBroker({ persist: false, ...ports() });
+  const b = await startBroker({ persist: false, ...ports() });
+  const direct = new DirectMqttTransport({ envName: 'mac-b', host: '127.0.0.1', mqttPort: b.mqttPort });
+  await direct.connect();
+  const sigA = await new EnvSignals({ envName: 'mac-a', mqttPort: a.mqttPort, friends: store(dir, 'a', 'mac-b', getPublicKey(skB)), directFor: () => direct, secretKey: skA, relays: ['wss://r'], pool, logger: {} }).start();
+  const sigB = await new EnvSignals({ envName: 'mac-b', mqttPort: b.mqttPort, friends: store(dir, 'b', 'mac-a', getPublicKey(skA)), secretKey: skB, relays: ['wss://r'], pool, logger: {} }).start();
+  const lasB = await las(b.mqttPort);
+  try {
+    assert.deepEqual(await sigA.send('mac-b', { type: 'speaking', on: true }), ['lan', 'nostr']);
+    await until(() => lasB.got.length === 1);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(lasB.got.length, 1, 'the Nostr copy was dropped as a duplicate');
+    assert.ok(lasB.got[0].id);
+  } finally {
+    lasB.c.end(true);
+    await sigA.close(); await sigB.close(); await direct.disconnect();
+    await a.close(); await b.close();
+  }
+});
+
+test('a LAN peer that changed address is found again through rehost', async () => {
+  const b = await startBroker({ persist: false, ...ports() });
+  const deadPort = nextPort++;
+  let lookups = 0;
+  const direct = new DirectMqttTransport({
+    envName: 'mac-b', host: '127.0.0.1', mqttPort: deadPort, reconnectBaseMs: 20,
+    rehost: async () => { lookups++; return { host: '127.0.0.1', mqttPort: b.mqttPort }; },
+  });
+  try {
+    await direct.connect().catch(() => direct._scheduleReconnect());
+    await until(() => direct.connected);
+    assert.ok(lookups >= 1);
+    assert.equal(direct.mqttPort, b.mqttPort);
+  } finally {
+    await direct.disconnect();
+    await b.close();
   }
 });

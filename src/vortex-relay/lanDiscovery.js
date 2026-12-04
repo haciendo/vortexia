@@ -65,6 +65,28 @@ export class LanDiscovery {
     return this;
   }
 
+  /**
+   * One fresh mDNS query for a peer: resolves {envName, host, mqttPort,
+   * wsPort} or null after `timeoutMs`. Used to re-find a peer whose address
+   * changed while its service stayed up (no new 'up' event).
+   */
+  async lookup(envName, timeoutMs = 3000) {
+    await this._ensure();
+    return new Promise((resolve) => {
+      const browser = this._bonjour.find({ type: SERVICE_TYPE });
+      const finish = (v) => { clearTimeout(timer); try { browser.stop(); } catch { /* stopped */ } resolve(v); };
+      const timer = setTimeout(() => finish(null), timeoutMs);
+      browser.on('up', (service) => {
+        if (service.txt?.envName !== envName) return;
+        const host = service.referer?.address || service.addresses?.find((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a)) || service.host;
+        const peer = { envName, host, mqttPort: service.port, wsPort: service.txt?.wsPort ? Number(service.txt.wsPort) : null };
+        this.peers.set(envName, peer);
+        finish(peer);
+      });
+      browser.update?.();
+    });
+  }
+
   _handleUp(service, cb) {
     const peerEnvName = service.txt?.envName;
     if (!peerEnvName || peerEnvName === this.envName) return; // ignore our own advertisement

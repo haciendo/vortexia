@@ -9,6 +9,8 @@
 // the receiver lets it expire (LAS: 30 s).
 //
 // Path, cheapest first:
+// Every send goes over both paths below (when available); the receiver keeps
+// the first copy by id.
 //   1. LAN direct: the bridge's live connection to the peer's broker
 //      publishes vortex-relay/env-signal/in/<ourEnv> there. The peer's broker
 //      only lets a signed-in friend publish under its own envName (broker.js),
@@ -52,6 +54,7 @@ export class EnvSignals {
     this.logger = logger;
     this.now = now;
     this._seen = new Map(); // nostr event id → expiry
+    this._seenSignals = new Map(); // signal id → expiry (LAN + Nostr copies of one send)
     this._sub = null;
     this.mqtt = null;
   }
@@ -72,9 +75,12 @@ export class EnvSignals {
       const { getPublicKey, SimplePool } = await import('nostr-tools');
       this.pubkey = getPublicKey(this.secretKey);
       if (!this.pool) this.pool = new SimplePool({ enablePing: true, enableReconnect: true, websocketImplementation: await nostrWebSocket() });
+      // One filter object, not an array: this nostr-tools takes a single
+      // Filter, and relays reject an array ("invalid type: sequence"), which
+      // silently killed every Nostr-delivered signal (2026-12-04).
       this._sub = this.pool.subscribeMany(
         this.relays,
-        [{ kinds: [ENV_SIGNAL_KIND], '#p': [this.pubkey], since: Math.floor(this.now() / 1000) - 30 }],
+        { kinds: [ENV_SIGNAL_KIND], '#p': [this.pubkey], since: Math.floor(this.now() / 1000) - 30 },
         { onevent: (e) => this._onNostr(e).catch((err) => this.logger.warn?.(`[vortexia] env-signal: nostr event: ${err.message}`)) },
       );
     }
@@ -101,32 +107,49 @@ export class EnvSignals {
     if (topic.startsWith(ENV_SIGNAL_IN_PREFIX)) {
       const from = topic.slice(ENV_SIGNAL_IN_PREFIX.length);
       if (!this._envFriend(from)) return;
-      this._deliver(from, msg?.signal, msg?.ts);
+      this._deliver(from, msg?.signal, msg?.ts, msg?.id);
     }
   }
 
-  _deliver(from, signal, ts) {
+  _deliver(from, signal, ts, id) {
     if (!signal || typeof signal !== 'object') return;
-    const t = Number(ts) || this.now();
-    if (this.now() - t > MAX_AGE_MS) return;
-    this.mqtt.publish(ENV_SIGNAL_RECV, JSON.stringify({ from, signal, ts: t }), { qos: 0, retain: false });
+    const now = this.now();
+    const t = Number(ts) || now;
+    if (now - t > MAX_AGE_MS) return;
+    // Each send goes over LAN and Nostr both: hand LAS only the first copy.
+    if (id) {
+      for (const [k, exp] of this._seenSignals) if (exp < now) this._seenSignals.delete(k);
+      if (this._seenSignals.has(id)) return;
+      this._seenSignals.set(id, now + 2 * MAX_AGE_MS);
+    }
+    this.mqtt.publish(ENV_SIGNAL_RECV, JSON.stringify({ from, signal, ts: t, ...(id ? { id } : {}) }), { qos: 0, retain: false });
   }
 
-  /** Send one signal to a paired env. Resolves with the path used: 'lan' | 'nostr'. */
+  /**
+   * Send one signal to a paired env, over LAN direct (when connected) AND
+   * Nostr: a LAN socket can look connected for up to ~30 s after the peer
+   * moved (DHCP) or slept, and a QoS 0 publish into it vanishes silently
+   * (2026-12-04: ba-mac → uy-mac lost every signal). The receiver drops the
+   * second copy by id. Resolves with the paths used, e.g. ['lan', 'nostr'].
+   */
   async send(to, signal) {
     if (!signal || typeof signal !== 'object' || Array.isArray(signal)) throw new Error('signal must be an object');
     const friend = this._envFriend(to);
     if (!friend) throw new Error(`"${to}" is not an active env friend`);
-    const body = JSON.stringify({ signal, ts: this.now() });
+    const body = JSON.stringify({ signal, ts: this.now(), id: crypto.randomBytes(8).toString('hex') });
     if (Buffer.byteLength(body) > MAX_SIGNAL_BYTES) throw new Error(`signal over ${MAX_SIGNAL_BYTES} bytes`);
 
     const direct = this.directFor(to);
     const directMqtt = direct?.connected ? direct.client?.mqttClient : null;
+    const paths = [];
     if (directMqtt?.connected) {
       directMqtt.publish(`${ENV_SIGNAL_IN_PREFIX}${this.envName}`, body, { qos: 0, retain: false });
-      return 'lan';
+      paths.push('lan');
     }
-    if (!this.pool || !this.pubkey) throw new Error(`no LAN path to ${to} and no Nostr key`);
+    if (!this.pool || !this.pubkey) {
+      if (paths.length) return paths;
+      throw new Error(`no LAN path to ${to} and no Nostr key`);
+    }
     const { finalizeEvent } = await import('nostr-tools');
     const nip44 = await import('nostr-tools/nip44');
     const event = finalizeEvent({
@@ -137,7 +160,8 @@ export class EnvSignals {
     }, this.secretKey);
     // Fire-and-forget: one relay taking it is enough, nobody waits on the rest.
     for (const p of this.pool.publish(this.relays, event)) Promise.resolve(p).catch(() => {});
-    return 'nostr';
+    paths.push('nostr');
+    return paths;
   }
 
   async _onNostr(event) {
@@ -152,6 +176,6 @@ export class EnvSignals {
     if (!verifyEvent(event)) return;
     const nip44 = await import('nostr-tools/nip44');
     const msg = JSON.parse(nip44.decrypt(event.content, nip44.getConversationKey(this.secretKey, event.pubkey)));
-    this._deliver(friend.envName, msg?.signal, msg?.ts);
+    this._deliver(friend.envName, msg?.signal, msg?.ts, msg?.id);
   }
 }

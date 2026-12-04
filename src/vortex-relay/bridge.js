@@ -168,6 +168,7 @@ export class VortexRelayBridge {
           peer.envName,
           new DirectMqttTransport({
             envName: peer.envName, host: peer.host, mqttPort: peer.mqttPort,
+            rehost: () => lanDiscovery.lookup(peer.envName),
             ...(ClientImpl ? { ClientImpl } : {}),
             ...(this.directCredentialsFor ? { credentialsFor: this.directCredentialsFor } : {}),
           }),
