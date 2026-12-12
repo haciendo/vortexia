@@ -106,4 +106,38 @@ class DailyRotatingLogger {
 }
 
 export const logger = new DailyRotatingLogger();
+
+// launchd's StandardOutPath/StandardErrorPath (scripts/install-service.sh)
+// have no rotation of their own and reached ~450 MB. launchd opens them with
+// O_APPEND, so truncating IN PLACE is safe — its next write lands at the new
+// end — while renaming would just leave launchd writing to the renamed file.
+// Cap: once a file passes STDIO_MAX_BYTES, keep only its last
+// STDIO_KEEP_BYTES (from a line boundary).
+const STDIO_LOGS = ['launchd.err.log', 'launchd.out.log'];
+const STDIO_MAX_BYTES = 10 * 1024 * 1024;
+const STDIO_KEEP_BYTES = 1024 * 1024;
+
+export function capStdioLogs({ dir = path.dirname(LOG_FILE), maxBytes = STDIO_MAX_BYTES, keepBytes = STDIO_KEEP_BYTES } = {}) {
+  for (const name of STDIO_LOGS) {
+    const file = path.join(dir, name);
+    try {
+      const { size } = fs.statSync(file);
+      if (size <= maxBytes) continue;
+      const fd = fs.openSync(file, 'r+');
+      try {
+        const tail = Buffer.alloc(Math.min(keepBytes, size));
+        fs.readSync(fd, tail, 0, tail.length, size - tail.length);
+        const nl = tail.indexOf(10);
+        const kept = nl >= 0 ? tail.subarray(nl + 1) : tail;
+        const header = Buffer.from(`[${new Date().toISOString()}] [vortexia] ${name} capped: dropped ${size - kept.length} older bytes\n`);
+        fs.ftruncateSync(fd, 0);
+        fs.writeSync(fd, Buffer.concat([header, kept]), 0, header.length + kept.length, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      /* missing file or best-effort failure — never crash the broker */
+    }
+  }
+}
 export { LOG_FILE, LOG_DIR };

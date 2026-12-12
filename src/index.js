@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startBroker, defaultDataDir } from './broker.js';
 import { scanScopes } from './scope.js';
-import { logger } from './logger.js';
+import { logger, capStdioLogs } from './logger.js';
 import { startLoopWatchdog } from './watchdog.js';
 import { VortexiaClient, dropMailbox } from './client.js';
 import { VortexRelayBridge } from './vortex-relay/bridge.js';
@@ -309,6 +309,9 @@ async function cmdStart() {
   logger.info(`  MQTT (WebSocket): localhost:${wsPort}`);
   logger.info(`  data dir:       ${defaultDataDir()}`);
   startLoopWatchdog();
+  // launchd's stdout/stderr files have no rotation — cap them now and hourly.
+  capStdioLogs();
+  setInterval(capStdioLogs, 60 * 60 * 1000).unref();
 
   const vortexRelay = await startVortexRelay(mqttPort, wsPort, wsServer).catch((err) => {
     logger.error(`[vortexia] vortex-relay failed to start: ${err.message}`);

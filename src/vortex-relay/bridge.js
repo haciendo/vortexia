@@ -116,6 +116,11 @@ export class VortexRelayBridge {
     // into resolution by _resolveEntries(), expired lazily.
     this._learned = new Map();
     this._syncGeneration = 0;
+    // name -> sorted envs joined, of the last collision warning logged, so a
+    // collision is warned once (and again only when its env set changes)
+    // instead of every 15s sync — that repeat filled launchd.err.log to
+    // hundreds of MB on both machines.
+    this._warnedCollisions = new Map();
     // Live DirectTransport per peer envName — see directTransport.js.
     // Populated by attachDirectTransport() (directly, or via
     // attachLanDiscovery() reacting to peers coming up/down).
@@ -374,9 +379,15 @@ export class VortexRelayBridge {
       // actually mattered, it didn't yet.
       return { entries: this._mergedEntries, collisions };
     }
+    const seen = new Map();
     for (const [name, envs] of collisions) {
+      const key = [...envs].sort().join(',');
+      seen.set(name, key);
+      if (this._warnedCollisions.get(name) === key) continue;
       console.warn(`[vortex-relay:${this.envName}] "${name}" exists in multiple environments: ${envs.join(', ')} — exact-name delivery to the bare name will require a name@env qualifier unless one is local`);
     }
+    // Forget names no longer colliding, so a later recurrence warns again.
+    this._warnedCollisions = seen;
     // A failed read (every relay threw for that envName this cycle — e.g. a
     // simultaneous Gist rate-limit + Nostr timeout, seen live) means
     // "unknown this cycle," not "this environment has no agents." Without
