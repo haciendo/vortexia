@@ -1,4 +1,4 @@
-# ACTIVE-CONTEXT — Vortexia (updated 2026-12-13, before the macOS 26.7.3 reboot)
+# ACTIVE-CONTEXT — Vortexia (updated 2026-12-13, before the macOS 26.7.3 reboot — confirmed)
 
 ## Last work (done, in master and pushed)
 - dbb6fc9 — the name-collision warning in bridge.js is logged once per name (again only if its env set changes);
@@ -13,6 +13,7 @@
 - See memory: device pairing (ENCRYPT=1 / AUTH=enforce pending), device gateway restart pending.
 
 ## Next step
+Only if José asks for it (System said it is his call):
 Run `node --test test/device-gateway.test.js` on its own (through npm test, for isolation) and find out why it hangs.
 
 ## Servers
