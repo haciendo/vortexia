@@ -190,6 +190,20 @@ async function startVortexRelay(mqttPort, wsPort, wsServer = null) {
   // it was up (the broker accepts publishes as soon as it binds) is
   // queued and handled, not dropped.
   const gateway = new VortexiaClient({ port: mqttPort });
+  // Sign in to LAN peers' brokers as their friend (ADR 0001 §5) — needs our Nostr key.
+  const directCredentialsFor = nostrSecretHex ? (peerEnv) => buildBrokerCredentials(Buffer.from(nostrSecretHex, 'hex'), peerEnv) : null;
+  // When this machine joined: its first paired environment (seeds carry no date).
+  const enrolledAt = Math.min(...envFriends.list().filter((f) => f.role === 'env' && f.addedAt).map((f) => f.addedAt));
+  const dataFile = (name) => path.join(defaultDataDir(), name);
+  // Attached before the gateway connects: its mailbox is delivered (and so
+  // emptied) the moment it does, and nobody listening meant lost messages.
+  const bridge = new VortexRelayBridge({
+    envName, relay, envNames, directCredentialsFor,
+    seenFile: dataFile(`relay-seen-${envName}.json`),
+    outboxDir: dataFile(`relay-outbox-${envName}`),
+    directoryCacheFile: dataFile(`relay-directory-${envName}.json`),
+    enrolledAt: Number.isFinite(enrolledAt) ? enrolledAt : null,
+  }).attach(gateway);
   await gateway.register(`${envName}-gateway`, { mailbox: true });
   // The client never reconnects by itself (reconnectPeriod 0). Without
   // this, one keep-alive timeout — the Mac sleeping is enough — left the
@@ -225,15 +239,6 @@ async function startVortexRelay(mqttPort, wsPort, wsServer = null) {
   });
   const stopGateway = async () => { gatewayStopping = true; clearTimeout(gatewayTimer); await gateway.close(); };
 
-  // Sign in to LAN peers' brokers as their friend (ADR 0001 §5) — needs our Nostr key.
-  const directCredentialsFor = nostrSecretHex ? (peerEnv) => buildBrokerCredentials(Buffer.from(nostrSecretHex, 'hex'), peerEnv) : null;
-  // When this machine joined: its first paired environment (seeds carry no date).
-  const enrolledAt = Math.min(...envFriends.list().filter((f) => f.role === 'env' && f.addedAt).map((f) => f.addedAt));
-  const bridge = new VortexRelayBridge({
-    envName, relay, envNames, directCredentialsFor,
-    seenFile: path.join(defaultDataDir(), `relay-seen-${envName}.json`),
-    enrolledAt: Number.isFinite(enrolledAt) ? enrolledAt : null,
-  }).attach(gateway);
   // Re-read on every publish tick (see startDirectorySync): the LAS backend
   // may come up after vortexia, and agents register late. A failed read
   // returns [] — keep the last non-empty roster rather than publishing an
@@ -336,8 +341,7 @@ async function cmdStart() {
     }, 5000).unref();
     try {
       if (vortexRelay) {
-        vortexRelay.bridge.stopPolling();
-        vortexRelay.bridge.stopDirectorySync();
+        vortexRelay.bridge.stop();
         vortexRelay.lan?.stop();
         await vortexRelay.stopGateway();
       }

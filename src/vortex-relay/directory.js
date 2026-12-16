@@ -23,6 +23,9 @@ export async function publishDirectory(relay, envName, agents) {
   await relay.writeFile(directoryFileFor(envName), {
     envName,
     agents,
+    // This version acknowledges vortex-relay messages (PROTOCOL.md,
+    // "Messages between machines"); absent = it never will.
+    features: ['ack'],
     updatedAt: Date.now(),
   });
 }
@@ -37,7 +40,7 @@ export async function publishDirectory(relay, envName, agents) {
  * @param {import('./relay.js').Relay} relay
  * @param {string[]} envNames - every environment expected to publish a
  *   directory file, this one included
- * @returns {Promise<{entries: Array<{envName: string, agentName: string, scopeText: string}>, collisions: Map<string, string[]>, failures: string[], missing: string[]}>}
+ * @returns {Promise<{entries: Array<{envName: string, agentName: string, scopeText: string}>, collisions: Map<string, string[]>, failures: string[], missing: string[], peers: Map<string, {updatedAt: number, acks: boolean}>}>}
  *   `collisions` maps a bare agentName to the list of envNames that both
  *   claim it — same name, different environments, same as two colleagues
  *   who happen to share a job title on different machines (e.g. "System"
@@ -57,6 +60,7 @@ export async function mergeDirectories(relay, envNames) {
   const byName = new Map();
   const failures = [];
   const missing = [];
+  const peers = new Map();
 
   for (const envName of envNames) {
     let snapshot;
@@ -81,6 +85,9 @@ export async function mergeDirectories(relay, envNames) {
     if (Array.isArray(snapshot) && !snapshot.length) missing.push(envName);
     const agents = Array.isArray(snapshot) ? snapshot : snapshot?.agents;
     if (!Array.isArray(agents)) continue;
+    if (!Array.isArray(snapshot)) {
+      peers.set(envName, { updatedAt: Number(snapshot.updatedAt) || 0, acks: Array.isArray(snapshot.features) && snapshot.features.includes('ack') });
+    }
 
     for (const agent of agents) {
       if (!agent?.agentName || !agent?.scopeText) continue;
@@ -98,7 +105,7 @@ export async function mergeDirectories(relay, envNames) {
     if (envs.length > 1) collisions.set(name, envs);
   }
 
-  return { entries, collisions, failures, missing };
+  return { entries, collisions, failures, missing, peers };
 }
 
 /**

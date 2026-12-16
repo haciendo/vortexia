@@ -41,20 +41,37 @@ export class LocalConnection {
   }
 }
 
+/** A routed message handed to another environment's bridge over a direct connection: the same object it would read from the relay, in `routed`. */
+export const VORTEX_RELAY_ROUTED_KIND = 'vortex-relay-routed';
+
 /** Adapts a DirectTransport (connect/send/disconnect — see directTransport.js) into the Connection shape the router selects between. */
 export class DirectConnection {
   priority = 10;
 
-  constructor(transport) {
+  /**
+   * `viaGateway`: hand the message to the peer's bridge, which drops repeats
+   * and acknowledges. Otherwise (a peer from before that, or one we know
+   * nothing about) straight into the agent's inbox.
+   */
+  constructor(transport, { viaGateway = false } = {}) {
     this.transport = transport;
     this.name = transport.name;
+    this.viaGateway = viaGateway;
   }
 
   isAvailable() { return this.transport.connected; }
 
   async deliver(envName, routed) {
+    if (this.viaGateway) {
+      await this.transport.send(`${envName}-gateway`, routed.text ?? routed.intent ?? '', {
+        kind: VORTEX_RELAY_ROUTED_KIND,
+        routed: { ...routed, transport: this.transport.name },
+      });
+      return;
+    }
     for (const agentName of routed.agentNames) {
       await this.transport.send(agentName, routed.text ?? routed.intent, {
+        ...(routed.id ? { id: routed.id } : {}),
         from: qualifySender(routed.from, routed.routedFrom, envName),
         kind: 'vortex-relay-delivery',
         routedFrom: routed.routedFrom,
@@ -120,6 +137,11 @@ export class ConnectionRouter {
 
   _isOpen(envName, conn) {
     return this._healthFor(envName, conn).openUntil > Date.now();
+  }
+
+  /** Forget `envName`'s failures: something changed, every connection deserves a new try. */
+  reset(envName) {
+    for (const key of this._health.keys()) if (key.startsWith(`${envName}:`)) this._health.delete(key);
   }
 
   _recordSuccess(envName, conn) {

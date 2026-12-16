@@ -15,7 +15,8 @@ import crypto from 'node:crypto';
 import { pickTargets } from './router.js';
 import { publishDirectory, mergeDirectories, resolveDirectoryName, splitSessionSelector } from './directory.js';
 import { DirectMqttTransport } from './directTransport.js';
-import { ConnectionRouter, LocalConnection, DirectConnection, RelayConnection, qualifySender } from './connection.js';
+import { ConnectionRouter, LocalConnection, DirectConnection, RelayConnection, qualifySender, VORTEX_RELAY_ROUTED_KIND } from './connection.js';
+import { RelayOutbox } from './outbox.js';
 
 // Retained on the local broker: the merged directory, for local consumers (PROTOCOL.md).
 export const LOCAL_DIRECTORY_TOPIC = 'vortex-relay/directory';
@@ -51,7 +52,21 @@ export function relayMessageKey(m) {
   return `sha:${crypto.createHash('sha256').update(JSON.stringify(m)).digest('hex')}`;
 }
 
+// Acks wait this long to travel together: one relay write for many messages.
+const ACK_DELAY_MS = 2000;
+const ACK_RETRY_MS = 30 * 1000;
+const ACK_BATCH = 500; // ids per ack, well under NIP-44's 64 KB
+// A live machine republishes its directory every 5 min; a longer gap means it was away.
+const AWAY_MS = 11 * 60 * 1000;
+
 const LEARNED_TTL_MS = 6 * 60 * 60 * 1000;
+
+function writeAtomic(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, data);
+  fs.renameSync(tmp, file);
+}
 
 export class VortexRelayBridge {
   /**
@@ -84,6 +99,9 @@ export class VortexRelayBridge {
    * `enrolledAt` (optional): ms when this machine joined (its first paired
    * environment). With no seenFile on disk yet, stored messages since then
    * are delivered; unknown, only those of the last few minutes are.
+   * `outboxDir` (optional): where messages to other environments wait until
+   * they arrive (outbox.js). `directoryCacheFile` (optional): the last merged
+   * directory, so names still resolve when vortexia starts with no network.
    */
   get envNames() {
     return typeof this._envNames === 'function' ? this._envNames() : this._envNames;
@@ -93,7 +111,7 @@ export class VortexRelayBridge {
     this._envNames = value;
   }
 
-  constructor({ envName, relay, directory = [], envNames, matchOpts = {}, transportPins = {}, seenFile = null, enrolledAt = null, directCredentialsFor = null }) {
+  constructor({ envName, relay, directory = [], envNames, matchOpts = {}, transportPins = {}, seenFile = null, enrolledAt = null, directCredentialsFor = null, outboxDir = null, directoryCacheFile = null, ackDelayMs = ACK_DELAY_MS, outboxOpts = {} }) {
     // Signs this environment in to a LAN peer's broker (auth.js); null = no credentials.
     this.directCredentialsFor = directCredentialsFor;
     this.envName = envName;
@@ -124,10 +142,22 @@ export class VortexRelayBridge {
     this._since = null;
     // Keys already reported as too old to deliver, so each is logged once per run.
     this._reportedOld = new Set();
+    // Messages already acknowledged, key -> highest attempt: a higher one
+    // means the sender never got our ack.
+    this._acked = new Map();
+    this._pendingAcks = new Map(); // env -> {ids: Map<id, attempt>, at: ms}
+    this._ackDelayMs = ackDelayMs;
     this._seen = this._loadSeen();
     // What resolveDirectoryName() searches — starts as the static seed,
     // widened by syncDirectory() once it's run at least once.
     this._mergedEntries = directory;
+    // What each environment's published snapshot says about it: {updatedAt, acks}.
+    this._peers = new Map();
+    this.directoryCacheFile = directoryCacheFile;
+    this._loadDirectoryCache();
+    this._online = null;
+    this._directUp = new Set();
+    this._lastTs = 0;
     // Agents proven to exist by a delivery we received (X, routedFrom E ⇒
     // X@E exists) even though E's published directory is stale or missing
     // them. key `X@E` -> {envName, agentName, scopeText, expires}. Folded
@@ -150,6 +180,16 @@ export class VortexRelayBridge {
     // going flaky mid-run) and delivery must see that swap.
     this._relayConnection = new RelayConnection(() => this.relay, { outboxFileFor: (env) => this.outboxFileFor(env) });
     this._localConnection = new LocalConnection((routed) => this._deliverLocally(routed));
+    this.outbox = new RelayOutbox({
+      dir: outboxDir,
+      label: `[vortex-relay:${envName}]`,
+      send: (env, routed) => this._sendFromOutbox(env, routed),
+      peerAcks: (env) => this._peerAcks(env),
+      isLinked: (env) => this._isLinked(env),
+      onGiveUp: (entry, reason) => this._giveUp(entry, reason),
+      onKick: (env) => this._router.reset(env),
+      ...outboxOpts,
+    });
   }
 
   /** Candidate Connections for `envName`, cheapest/fastest first is handled by the router — this just filters to what applies. */
@@ -157,7 +197,7 @@ export class VortexRelayBridge {
     if (envName === this.envName) return [this._localConnection];
     const connections = [];
     const direct = this._directTransports.get(envName);
-    if (direct) connections.push(new DirectConnection(direct));
+    if (direct) connections.push(new DirectConnection(direct, { viaGateway: this._peerAcks(envName) === true }));
     connections.push(this._relayConnection);
     return connections;
   }
@@ -167,6 +207,7 @@ export class VortexRelayBridge {
     await this.detachDirectTransport(envName);
     this._directTransports.set(envName, transport);
     await transport.connect();
+    this._watchDirect();
     return transport;
   }
 
@@ -221,34 +262,110 @@ export class VortexRelayBridge {
         console.error(`[vortex-relay:${this.envName}] failed handling local message:`, err);
       });
     });
+    this._tickTimer = setInterval(() => this.tick(), 1000);
+    this._tickTimer.unref?.();
     return this;
+  }
+
+  /** Stop every timer. What is still pending stays in the outbox. */
+  stop() {
+    this.stopPolling();
+    this.stopDirectorySync();
+    clearInterval(this._tickTimer);
+    this._tickTimer = null;
+  }
+
+  tick() {
+    this._watchDirect();
+    this.outbox.tick();
+    this._flushAcks().catch((err) => console.error(`[vortex-relay:${this.envName}] sending acks failed:`, err));
+  }
+
+  /** A direct connection that came up (found, or back after a drop) carries what was waiting. */
+  _watchDirect() {
+    for (const [env, transport] of this._directTransports) {
+      if (!transport.connected) { this._directUp.delete(env); continue; }
+      if (this._directUp.has(env)) continue;
+      this._directUp.add(env);
+      // Only to a peer that drops repeats: it may already have them from the relay.
+      this.outbox.kick(env, { resend: this._peerAcks(env) === true });
+    }
+    for (const env of this._directUp) if (!this._directTransports.has(env)) this._directUp.delete(env);
+  }
+
+  /** Does this environment's version acknowledge messages? null = nothing known yet. */
+  _peerAcks(envName) {
+    return this._peers.get(envName)?.acks ?? null;
+  }
+
+  /** Paired, configured, or in the static seed: somewhere we are allowed to write to. */
+  _isLinked(envName) {
+    return envName === this.envName || Boolean(this.envNames?.includes(envName)) || this.directory.some((e) => e.envName === envName);
+  }
+
+  async _sendFromOutbox(envName, routed) {
+    const acks = this._peerAcks(envName);
+    const via = await this._deliverToEnv(envName, routed);
+    const direct = via !== 'relay';
+    // Straight into the agent's inbox on its own broker is as far as it goes.
+    return { done: acks === false || (direct && acks !== true), viaGateway: direct && acks === true };
+  }
+
+  /** Tell the sender a message is being given up on. False if it can't be told now. */
+  _giveUp(entry, reason) {
+    const { from, text, intent, id } = entry.routed;
+    console.warn(`[vortex-relay:${this.envName}] message ${id} from ${from} to ${entry.to}: ${reason}`);
+    if (!from) return true;
+    if (!this.localClient || this.localClient.connected === false) return false;
+    const said = String(text ?? intent ?? '');
+    try {
+      this.localClient.send(from, `${reason}. Message to ${entry.to}: "${said.length > 200 ? `${said.slice(0, 200)}…` : said}"`, {
+        kind: 'vortex-relay-direct-error', to: entry.to, failedId: id,
+      });
+      return true;
+    } catch { return false; }
+  }
+
+  /**
+   * A message for `envName`. Another environment: into the outbox, on disk
+   * before anything else happens. This one: straight to its broker.
+   */
+  async _dispatch(envName, routed, { to } = {}) {
+    if (envName === this.envName) {
+      try { await this._deliverToEnv(envName, routed); return; } catch (err) {
+        console.warn(`[vortex-relay:${this.envName}] local delivery failed (${err.message}) — kept in the outbox`);
+      }
+    }
+    await this.outbox.add(envName, routed, { to });
+  }
+
+  /** Send time, never repeated or going back: the receiver orders by it. */
+  _nextTs() {
+    this._lastTs = Math.max(Date.now(), this._lastTs + 1);
+    return this._lastTs;
   }
 
   async _onLocalMessage(envelope) {
     if (envelope.kind === VORTEX_RELAY_DIRECT_KIND) {
       return this._onDirectMessage(envelope);
     }
+    if (envelope.kind === VORTEX_RELAY_ROUTED_KIND) {
+      if (envelope.routed && typeof envelope.routed === 'object' && this._receive(envelope.routed)) this._saveSeen();
+      return;
+    }
     if (envelope.kind !== VORTEX_RELAY_KIND) return;
 
     const targets = await pickTargets(envelope.intent, this._mergedEntries, this.matchOpts);
-    const agentNamesByEnv = new Map();
-    for (const t of targets) {
-      if (!agentNamesByEnv.has(t.envName)) agentNamesByEnv.set(t.envName, []);
-      agentNamesByEnv.get(t.envName).push(t.agentName);
-    }
-
-    for (const [envName, agentNames] of agentNamesByEnv) {
-      const routed = {
-        id: crypto.randomUUID(),
-        from: envelope.from,
-        intent: envelope.intent,
-        text: envelope.text,
-        agentNames,
-        routedFrom: this.envName,
-        ts: Date.now(),
-      };
-      await this._deliverToEnv(envName, routed);
-    }
+    // One message per agent, not per environment, so each is retried alone.
+    await Promise.all(targets.map((t) => this._dispatch(t.envName, {
+      id: crypto.randomUUID(),
+      from: envelope.from,
+      intent: envelope.intent,
+      text: envelope.text,
+      agentNames: [t.agentName],
+      routedFrom: this.envName,
+      ts: this._nextTs(),
+    })));
   }
 
   /**
@@ -258,7 +375,7 @@ export class VortexRelayBridge {
    * transportPins[envName] (see connection.js and the constructor doc).
    */
   async _deliverToEnv(envName, routed) {
-    await this._router.deliver(envName, routed, this._connectionsFor(envName), { pin: this.transportPins[envName] });
+    return this._router.deliver(envName, routed, this._connectionsFor(envName), { pin: this.transportPins[envName] });
   }
 
   // `routed.transport` — how this message actually reached this agent:
@@ -272,6 +389,7 @@ export class VortexRelayBridge {
     this._learnSender(routed.from, routed.routedFrom);
     for (const agentName of routed.agentNames) {
       this.localClient.send(agentName, routed.text ?? routed.intent, {
+        ...(routed.id ? { id: routed.id } : {}),
         from,
         kind: 'vortex-relay-delivery',
         routedFrom: routed.routedFrom,
@@ -327,11 +445,21 @@ export class VortexRelayBridge {
   async _onDirectMessage(envelope) {
     // `Name@env/<session>`: route on `Name@env`, carry the selector as-is.
     const { address, session } = splitSessionSelector(envelope.to);
-    const resolved = resolveDirectoryName(address, this.envName, this._resolveEntries());
+    let resolved = resolveDirectoryName(address, this.envName, this._resolveEntries());
 
     if (resolved.status === 'not-found') {
-      this._replyDirectError(envelope, `no agent named "${envelope.to}" is known across vortex-relay`);
-      return;
+      // A paired machine whose directory we haven't seen (it's off, or new)
+      // is still an address: keep the message for it.
+      const at = address.lastIndexOf('@');
+      const env = at > 0 ? address.slice(at + 1) : null;
+      if (env && env !== this.envName && this._isLinked(env)) {
+        resolved = { status: 'resolved', envName: env, agentName: address.slice(0, at) };
+      } else {
+        this._replyDirectError(envelope, env && env !== this.envName
+          ? `"${env}" is not paired with ${this.envName}, so "${envelope.to}" can't be reached`
+          : `no agent named "${envelope.to}" is known across vortex-relay`);
+        return;
+      }
     }
     if (resolved.status === 'ambiguous') {
       this._replyDirectError(
@@ -348,9 +476,9 @@ export class VortexRelayBridge {
       agentNames: [resolved.agentName],
       ...(session ? { session } : {}),
       routedFrom: this.envName,
-      ts: Date.now(),
+      ts: this._nextTs(),
     };
-    await this._deliverToEnv(resolved.envName, routed);
+    await this._dispatch(resolved.envName, routed, { to: envelope.to });
   }
 
   _replyDirectError(envelope, reason) {
@@ -386,7 +514,7 @@ export class VortexRelayBridge {
     // most-recently-STARTED call's result ever win, regardless of finish
     // order.
     const generation = ++this._syncGeneration;
-    const { entries, collisions, failures, missing } = await mergeDirectories(this.relay, this.envNames);
+    const { entries, collisions, failures, missing, peers } = await mergeDirectories(this.relay, this.envNames);
     if (generation !== this._syncGeneration) {
       // A newer syncDirectory() call has since started — its result (once
       // it lands) is what should win, not this now-stale one. Bail out
@@ -428,7 +556,48 @@ export class VortexRelayBridge {
     // never call publishSelf/syncDirectory against a real relay directory.
     this._mergedEntries = [...this.directory, ...entries];
     this._publishLocalDirectory();
+    this._notePeers(peers);
+    this._saveDirectoryCache();
     return { entries: this._mergedEntries, collisions };
+  }
+
+  /** What this sync says about who is around: wakes the outbox when the network or a peer is back. */
+  _notePeers(peers) {
+    const back = [];
+    for (const [env, peer] of peers) {
+      const known = this._peers.get(env);
+      if (known && peer.updatedAt < known.updatedAt) continue; // a relay's stale copy
+      this._peers.set(env, peer);
+      if (env !== this.envName && (!known || peer.updatedAt - known.updatedAt > AWAY_MS)) back.push(env);
+    }
+    const online = peers.size > 0;
+    if (online && this._online === false) this.outbox.kick();
+    this._online = online;
+    for (const env of back) this.outbox.peerReappeared(env);
+  }
+
+  _loadDirectoryCache() {
+    if (!this.directoryCacheFile) return;
+    try {
+      const { entries, peers } = JSON.parse(fs.readFileSync(this.directoryCacheFile, 'utf8'));
+      const linked = (entries ?? []).filter((e) => e?.agentName && this._isLinked(e.envName));
+      this._mergedEntries = [...this.directory, ...linked];
+      this._peers = new Map(Object.entries(peers ?? {}));
+    } catch (err) {
+      if (err.code !== 'ENOENT') console.warn(`[vortex-relay:${this.envName}] directory cache unreadable (${err.message}) — waiting for the first sync`);
+    }
+  }
+
+  _saveDirectoryCache() {
+    if (!this.directoryCacheFile) return;
+    const data = JSON.stringify({ entries: this._mergedEntries.filter((e) => !this.directory.includes(e)), peers: Object.fromEntries(this._peers) });
+    if (data === this._lastDirectoryCache) return;
+    try {
+      writeAtomic(this.directoryCacheFile, data);
+      this._lastDirectoryCache = data;
+    } catch (err) {
+      console.warn(`[vortex-relay:${this.envName}] could not write directory cache: ${err.message}`);
+    }
   }
 
   /**
@@ -556,27 +725,13 @@ export class VortexRelayBridge {
     if (!Array.isArray(messages)) return;
     let changed = false;
     const tooOld = [];
+    // The store's own order isn't reliable (Nostr dates events by the second).
+    const ordered = [...messages].sort((a, b) => (a?.ts ?? 0) - (b?.ts ?? 0));
     try {
-      for (const m of messages) {
-        const key = relayMessageKey(m);
-        if (this._seen.has(key)) continue;
-        if (this._isTooOld(m)) {
-          if (!this._reportedOld.has(key)) tooOld.push(m);
-          this._reportedOld.add(key);
-          continue;
-        }
-        // The broker connection drops when the Mac sleeps: leave the rest
-        // unseen, the next poll after the gateway reconnects delivers them.
-        if (this.localClient?.connected === false) break;
-        try {
-          this._deliverLocally(m);
-        } catch (err) {
-          if (this.localClient?.connected === false) break;
-          // Undeliverable (malformed): retrying every poll would never help.
-          console.error(`[vortex-relay:${this.envName}] dropped undeliverable message ${key}: ${err.message}`);
-        }
-        this._seen.set(key, Date.now());
-        changed = true;
+      for (const m of ordered) {
+        const received = this._receive(m, { tooOld });
+        if (received === null) break;
+        changed = received || changed;
       }
     } finally {
       if (changed) this._saveSeen();
@@ -584,9 +739,84 @@ export class VortexRelayBridge {
     if (tooOld.length) this._logTooOld(tooOld);
   }
 
+  /**
+   * A message from another environment, from the relay or handed over
+   * directly. Delivers it unless it's a repeat, and acknowledges it if the
+   * sender asks. Returns whether the seen-set changed, or null when the
+   * local broker is unreachable and it has to be offered again later.
+   */
+  _receive(m, { tooOld = [] } = {}) {
+    if (Array.isArray(m?.ackOf)) {
+      this.outbox.acknowledge(m.routedFrom, m.ackOf);
+      return false;
+    }
+    const key = relayMessageKey(m);
+    if (this._seen.has(key)) {
+      this._queueAck(m, key);
+      return false;
+    }
+    if (this._isTooOld(m)) {
+      if (!this._reportedOld.has(key)) tooOld.push(m);
+      this._reportedOld.add(key);
+      return false;
+    }
+    // The broker connection drops when the Mac sleeps: leave it unseen, the
+    // next poll after the gateway reconnects (or the sender's retry) delivers it.
+    if (this.localClient?.connected === false) return null;
+    try {
+      this._deliverLocally(m);
+    } catch (err) {
+      if (this.localClient?.connected === false) return null;
+      // Undeliverable (malformed): retrying every poll would never help.
+      console.error(`[vortex-relay:${this.envName}] dropped undeliverable message ${key}: ${err.message}`);
+    }
+    this._seen.set(key, Date.now());
+    this._queueAck(m, key);
+    return true;
+  }
+
+  _queueAck(m, key) {
+    if (!m.ack || !m.id || !m.routedFrom || m.routedFrom === this.envName || !this._isLinked(m.routedFrom)) return;
+    const attempt = Number(m.attempt) || 1;
+    if (attempt <= (this._acked.get(key) ?? 0)) return;
+    let pending = this._pendingAcks.get(m.routedFrom);
+    if (!pending) this._pendingAcks.set(m.routedFrom, pending = { ids: new Map(), at: Date.now() + this._ackDelayMs });
+    pending.ids.set(m.id, Math.max(attempt, pending.ids.get(m.id) ?? 0));
+  }
+
+  /**
+   * An ack is a routed message for nobody (`agentNames: []`) carrying the
+   * ids, so a version that knows nothing of acks delivers it to no one. Not
+   * kept in the outbox: if it's lost, the sender sends again and is answered again.
+   */
+  async _flushAcks() {
+    for (const [env, pending] of this._pendingAcks) {
+      if (pending.busy || pending.at > Date.now()) continue;
+      const batch = [...pending.ids].slice(0, ACK_BATCH);
+      pending.busy = true;
+      try {
+        await this._deliverToEnv(env, {
+          id: crypto.randomUUID(), agentNames: [], ackOf: batch.map(([id]) => id), routedFrom: this.envName, ts: Date.now(),
+        });
+        for (const [id, attempt] of batch) {
+          this._acked.set(`id:${id}`, attempt);
+          if (pending.ids.get(id) === attempt) pending.ids.delete(id);
+        }
+        this._saveSeen();
+        pending.at = Date.now() + this._ackDelayMs;
+      } catch {
+        pending.at = Date.now() + ACK_RETRY_MS;
+      } finally {
+        pending.busy = false;
+      }
+      if (!pending.ids.size) this._pendingAcks.delete(env);
+    }
+  }
+
   _isTooOld(m) {
     const ts = m?.ts;
-    if (this._since && (ts ?? 0) < this._since) return true;
+    // Sent again by a machine still waiting for our ack: we never had it.
+    if (this._since && (ts ?? 0) < this._since && !(m?.ack && m.attempt > 1)) return true;
     return typeof ts === 'number' && ts < Date.now() - SEEN_TTL_MS;
   }
 
@@ -605,6 +835,7 @@ export class VortexRelayBridge {
       const data = JSON.parse(fs.readFileSync(this.seenFile, 'utf8'));
       for (const [k, t] of Object.entries(data?.seen ?? {})) seen.set(k, t);
       if (typeof data?.since === 'number') this._since = data.since;
+      for (const [k, n] of Object.entries(data?.acked ?? {})) if (seen.has(k)) this._acked.set(k, n);
     } catch (err) {
       if (err.code === 'ENOENT') {
         // First run. Write the file now, not on the first message: a machine
@@ -625,11 +856,13 @@ export class VortexRelayBridge {
     let entries = [...this._seen].filter(([, t]) => t >= cutoff);
     if (entries.length > SEEN_MAX) entries = entries.sort((a, b) => a[1] - b[1]).slice(-SEEN_MAX);
     this._seen = new Map(entries);
+    for (const k of this._acked.keys()) if (!this._seen.has(k)) this._acked.delete(k);
     try {
-      fs.mkdirSync(path.dirname(this.seenFile), { recursive: true });
-      const tmp = `${this.seenFile}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ ...(this._since ? { since: this._since } : {}), seen: Object.fromEntries(entries) }));
-      fs.renameSync(tmp, this.seenFile);
+      writeAtomic(this.seenFile, JSON.stringify({
+        ...(this._since ? { since: this._since } : {}),
+        seen: Object.fromEntries(entries),
+        ...(this._acked.size ? { acked: Object.fromEntries(this._acked) } : {}),
+      }));
     } catch (err) {
       console.warn(`[vortex-relay:${this.envName}] could not write relay seen-set ${this.seenFile}: ${err.message}`);
     }

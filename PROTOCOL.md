@@ -264,6 +264,61 @@ changes apply without a restart. A key-free view is retained on
   stays listed so a UI can show it, and so a seed can never re-trust it.
 - Published only while vortex-relay is enabled here.
 
+## Messages between machines
+
+A local agent or backend sends to another environment by publishing a
+`vortex-relay-direct` message (`to: "Name@env"`) to its own
+`<env>-gateway` inbox. From there vortexia takes responsibility for it:
+
+1. **Stored first.** It is written to `data/relay-outbox-<env>/` (one file
+   per message) before the first attempt, and removed only when the other
+   machine has it. It survives restarts.
+2. **Sent by whatever works** (LAN, then the relays), in order per
+   destination. While nothing does, it is retried with growing waits (2 s up
+   to 5 min), and at once when the network returns, the machine wakes up, or
+   the other one reappears. One that fails over and over while the network
+   works stops holding up the ones behind it.
+3. **Acknowledged.** A relay accepting a message doesn't prove it arrived.
+   It is kept until the other machine's ack, and sent again, with the same
+   `id`, after 1 h, 6 h, 24 h and then every 72 h without one.
+4. **Never dropped in silence.** After 30 days (the mailbox TTL), or if
+   1000 messages already wait for that environment, the sender gets a
+   `vortex-relay-direct-error` with the reason, `to`, `failedId` and the
+   start of the text.
+
+`Name@env` is accepted for any paired environment, even one whose directory
+has never been seen; only an environment that isn't paired is refused. So a
+misspelled agent name at a paired environment is not reported: it goes to a
+mailbox nobody reads.
+
+What travels (an entry in the peer's relay inbox, or, over the LAN, the
+`routed` field of a `kind: "vortex-relay-routed"` message to the peer's
+`<env>-gateway`):
+
+```json
+{ "id": "…", "from": "System", "agentNames": ["coach"], "text": "hello",
+  "routedFrom": "ba-mac", "ts": 1787958159823, "ack": true, "attempt": 1 }
+```
+
+- `id` — the same on every attempt and path, and the `id` of the envelope
+  the agent finally gets. The receiver delivers each `id` once.
+- `ack: true` — the sender waits for an ack. `attempt` grows with each try;
+  a repeat with a higher one is not delivered again but is acknowledged
+  again, since the first ack evidently got lost.
+- `ts` — also the order: strictly increasing per sender. Messages older than
+  30 days are not delivered.
+
+An ack is `{ "id", "agentNames": [], "ackOf": ["<id>", …], "routedFrom", "ts" }`
+by the same paths, many ids at a time. It means the message reached the
+broker of the machine where the agent lives, not that the agent read it.
+
+**Older versions.** An environment that sends acks says so in its published
+directory (`"features": ["ack"]`). For one whose directory doesn't, a
+message is done when a transport takes it (as before), and over the LAN it
+goes straight to the agent's inbox as `vortex-relay-delivery`; there, a
+repeat after a lost confirmation can still arrive twice, with the same `id`.
+An older version delivers an ack to no one, because `agentNames` is empty.
+
 ## Env signals (machine to machine)
 
 A small JSON object from this environment to a paired one, with no agent and
