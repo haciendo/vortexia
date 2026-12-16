@@ -287,9 +287,13 @@ A local agent or backend sends to another environment by publishing a
    start of the text.
 
 `Name@env` is accepted for any paired environment, even one whose directory
-has never been seen; only an environment that isn't paired is refused. So a
-misspelled agent name at a paired environment is not reported: it goes to a
-mailbox nobody reads.
+has never been seen; only an environment that isn't paired is refused. If
+the directory is known and doesn't list that agent, the message is kept and
+sent all the same, and the sender gets a `vortex-relay-direct-notice` (at
+most one per hour for the same address): `to`, `known` (the names that
+environment does list, closest first) and a readable `text`. Unlike
+`vortex-relay-direct-error`, it doesn't mean the message failed. With no
+directory seen yet there is nothing to compare against, and no notice.
 
 What travels (an entry in the peer's relay inbox, or, over the LAN, the
 `routed` field of a `kind: "vortex-relay-routed"` message to the peer's

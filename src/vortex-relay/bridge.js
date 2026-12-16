@@ -59,7 +59,20 @@ const ACK_BATCH = 500; // ids per ack, well under NIP-44's 64 KB
 // A live machine republishes its directory every 5 min; a longer gap means it was away.
 const AWAY_MS = 11 * 60 * 1000;
 
+const NOTICE_EVERY_MS = 60 * 60 * 1000; // per sender and address
+const NOTICE_MAX_NAMES = 50;
+
 const LEARNED_TTL_MS = 6 * 60 * 60 * 1000;
+
+function editDistance(a, b) {
+  let row = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) next[j] = Math.min(next[j - 1] + 1, row[j] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    row = next;
+  }
+  return row[b.length];
+}
 
 function writeAtomic(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -158,6 +171,7 @@ export class VortexRelayBridge {
     this._online = null;
     this._directUp = new Set();
     this._lastTs = 0;
+    this._noticed = new Map(); // sender + address -> when it was last told the name isn't listed
     // Agents proven to exist by a delivery we received (X, routedFrom E ⇒
     // X@E exists) even though E's published directory is stale or missing
     // them. key `X@E` -> {envName, agentName, scopeText, expires}. Folded
@@ -445,6 +459,7 @@ export class VortexRelayBridge {
   async _onDirectMessage(envelope) {
     // `Name@env/<session>`: route on `Name@env`, carry the selector as-is.
     const { address, session } = splitSessionSelector(envelope.to);
+    let unlisted = false;
     let resolved = resolveDirectoryName(address, this.envName, this._resolveEntries());
 
     if (resolved.status === 'not-found') {
@@ -454,6 +469,7 @@ export class VortexRelayBridge {
       const env = at > 0 ? address.slice(at + 1) : null;
       if (env && env !== this.envName && this._isLinked(env)) {
         resolved = { status: 'resolved', envName: env, agentName: address.slice(0, at) };
+        unlisted = this._peers.has(env);
       } else {
         this._replyDirectError(envelope, env && env !== this.envName
           ? `"${env}" is not paired with ${this.envName}, so "${envelope.to}" can't be reached`
@@ -478,7 +494,37 @@ export class VortexRelayBridge {
       routedFrom: this.envName,
       ts: this._nextTs(),
     };
-    await this._dispatch(resolved.envName, routed, { to: envelope.to });
+    const sending = this._dispatch(resolved.envName, routed, { to: envelope.to });
+    // Already stored (the outbox writes before its first await), unless it was full.
+    if (unlisted && this.outbox.entries(resolved.envName).some((e) => e.routed.id === routed.id)) {
+      this._noticeUnlisted(envelope, resolved);
+    }
+    await sending;
+  }
+
+  /**
+   * The machine is known but lists no such agent: probably a typo, maybe an
+   * agent that is about to exist. The message is kept; the sender is told
+   * which names there are. Not a `vortex-relay-direct-error`: that means
+   * "not sent", and LAS would have the sender send it again.
+   */
+  _noticeUnlisted(envelope, { envName, agentName }) {
+    if (!envelope.from) return;
+    const key = `${envelope.from}\n${agentName}@${envName}`;
+    if (Date.now() - (this._noticed.get(key) ?? -Infinity) < NOTICE_EVERY_MS) return;
+    const names = [...new Set(this._resolveEntries().filter((e) => e.envName === envName).map((e) => e.agentName))];
+    const distance = new Map(names.map((n) => [n, editDistance(n.toLowerCase(), agentName.toLowerCase())]));
+    names.sort((a, b) => distance.get(a) - distance.get(b) || a.localeCompare(b));
+    const shown = names.slice(0, NOTICE_MAX_NAMES).join(', ') + (names.length > NOTICE_MAX_NAMES ? ` and ${names.length - NOTICE_MAX_NAMES} more` : '');
+    try {
+      this.localClient.send(envelope.from, `${envName} lists no agent named "${agentName}". The message was kept and will be delivered to that name anyway; if it was a typo, send it again to the right one. `
+        + (names.length ? `Agents on ${envName}, closest name first: ${shown}` : `${envName} lists no agents right now`), {
+        kind: 'vortex-relay-direct-notice', to: envelope.to, known: names,
+      });
+      this._noticed.set(key, Date.now());
+    } catch (err) {
+      console.warn(`[vortex-relay:${this.envName}] could not tell ${envelope.from} that ${envelope.to} is not listed: ${err.message}`);
+    }
   }
 
   _replyDirectError(envelope, reason) {

@@ -273,6 +273,46 @@ test('outbox full: the new message is refused with a notice, the ones waiting st
   assert.match(mac.errors()[0], /not sent: 2 messages are already waiting for pc.*"3"/);
 });
 
+test('a name the other machine does not list: kept and sent, and the sender is told which names exist', async () => {
+  const net = new Net();
+  const mac = machine('mac', net), pc = machine('pc', net);
+  const notices = () => mac.got.filter((m) => m.kind === 'vortex-relay-direct-notice');
+  await mac.say('too early to know', 'Bbo@pc');
+  assert.equal(notices().length, 0, 'no directory yet: nothing to compare against');
+
+  await pc.bridge.publishSelf(['System', 'Zoe', 'Bob'].map((agentName) => ({ agentName, scopeText: 'x' })));
+  await mac.run();
+  net.down = true;
+  await mac.say('typo', 'Bbo@pc/shell');
+  assert.equal(notices().length, 1);
+  assert.equal(notices()[0].to, 'Ana');
+  assert.equal(notices()[0].known[0], 'Bob', 'closest first');
+  assert.match(notices()[0].text, /pc lists no agent named "Bbo".*kept.*Bob, .*System/);
+  assert.deepEqual(mac.errors(), [], 'not a rejection');
+
+  await mac.say('again', 'Bbo@pc');
+  assert.equal(notices().length, 1, 'not on every message');
+  advance(2 * HOUR);
+  await mac.say('later', 'Bbo@pc');
+  assert.equal(notices().length, 2);
+  await mac.say('right', 'Bob@pc');
+  assert.equal(notices().length, 2);
+
+  net.down = false;
+  await mac.run(); await pc.run();
+  assert.deepEqual(pc.got.map((m) => [m.to, m.text]), [['Bbo', 'too early to know'], ['Bbo', 'typo'], ['Bbo', 'again'], ['Bbo', 'later'], ['Bob', 'right']]);
+});
+
+test('a name not listed and the outbox full: only the refusal, not a notice saying it was kept', async () => {
+  const net = new Net();
+  const mac = machine('mac', net, { outboxOpts: { cap: 1 } }), pc = machine('pc', net);
+  await pc.publish(); await mac.run();
+  net.down = true;
+  await mac.say('1'); await mac.say('2', 'Bbo@pc');
+  assert.equal(mac.errors().length, 1);
+  assert.equal(mac.got.length, 1);
+});
+
 test('an environment that is not paired is refused; so is an unknown bare name', async () => {
   const net = new Net();
   const mac = machine('mac', net);
