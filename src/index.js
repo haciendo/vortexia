@@ -227,7 +227,13 @@ async function startVortexRelay(mqttPort, wsPort, wsServer = null) {
 
   // Sign in to LAN peers' brokers as their friend (ADR 0001 §5) — needs our Nostr key.
   const directCredentialsFor = nostrSecretHex ? (peerEnv) => buildBrokerCredentials(Buffer.from(nostrSecretHex, 'hex'), peerEnv) : null;
-  const bridge = new VortexRelayBridge({ envName, relay, envNames, seenFile: path.join(defaultDataDir(), `relay-seen-${envName}.json`), directCredentialsFor }).attach(gateway);
+  // When this machine joined: its first paired environment (seeds carry no date).
+  const enrolledAt = Math.min(...envFriends.list().filter((f) => f.role === 'env' && f.addedAt).map((f) => f.addedAt));
+  const bridge = new VortexRelayBridge({
+    envName, relay, envNames, directCredentialsFor,
+    seenFile: path.join(defaultDataDir(), `relay-seen-${envName}.json`),
+    enrolledAt: Number.isFinite(enrolledAt) ? enrolledAt : null,
+  }).attach(gateway);
   // Re-read on every publish tick (see startDirectorySync): the LAS backend
   // may come up after vortexia, and agents register late. A failed read
   // returns [] — keep the last non-empty roster rather than publishing an

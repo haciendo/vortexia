@@ -228,7 +228,8 @@ good (LAS: on `DELETE /sessions/<sid>`):
 
 vortex-relay merges every environment's roster (each agent's name, scope
 and, optionally, `color`) and keeps it on this environment's broker,
-retained on `vortex-relay/directory`, republished only when it changes:
+retained on `vortex-relay/directory`, republished when it changes and when
+vortexia reconnects to the broker:
 
 ```json
 { "envName": "ba-mac", "updatedAt": 1787958159823,

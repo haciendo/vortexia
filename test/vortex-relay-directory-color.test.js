@@ -64,3 +64,25 @@ test('syncDirectory publishes the merged directory retained on the local broker,
   assert.equal(published.length, 2);
   assert.equal(published[1].payload.entries[0].color, '#0000ff', 'a color change on the other machine arrives');
 });
+
+test('the Mac slept: an offline sync does not empty the directory, and it is republished on reconnect', async () => {
+  const relay = new InMemoryRelay();
+  await publishDirectory(relay, 'uy-mac', [{ agentName: 'coach', scopeText: 'c' }]);
+  const bridge = new VortexRelayBridge({ envName: 'ba-mac', relay, envNames: ['uy-mac'] });
+  const published = [];
+  const client = (connected) => ({ connected, publish: (_t, payload) => published.push(JSON.parse(payload).entries.length) });
+  bridge.localClient = { mqttClient: client(true) };
+  await bridge.syncDirectory();
+  bridge.relay = new InMemoryRelay(); // offline: a Nostr query answers with nothing
+  bridge.localClient.mqttClient.connected = false;
+  const { entries } = await bridge.syncDirectory();
+  assert.equal(entries.length, 1);
+  bridge.relay = relay;
+  bridge.localClient.mqttClient = client(true);
+  await bridge.syncDirectory();
+  await bridge.syncDirectory();
+  assert.deepEqual(published, [1, 1], 'once per connection, never empty');
+  await publishDirectory(relay, 'uy-mac', []);
+  await bridge.syncDirectory();
+  assert.deepEqual(published, [1, 1, 0], 'a roster really emptied still gets through');
+});

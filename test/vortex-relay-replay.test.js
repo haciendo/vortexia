@@ -40,7 +40,6 @@ test('the seen-set survives a restart: a new bridge on the same file delivers on
   const relay = scriptedRelay();
   relay.next = [msg('a', 'one')];
   const first = bridgeWith(relay, { seenFile });
-  first.bridge._bootstrapCutoff = null; // treat as an established install
   await first.bridge._pollOnce();
   assert.deepEqual(first.delivered, ['one']);
 
@@ -50,7 +49,7 @@ test('the seen-set survives a restart: a new bridge on the same file delivers on
   assert.deepEqual(second.delivered, ['two']);
 });
 
-test('first run with no seen file: old stored messages are marked seen, recent ones still delivered', async () => {
+test('first run, enrolment date unknown: only recent stored messages are delivered', async () => {
   const seenFile = tmpFile();
   const relay = scriptedRelay();
   relay.next = [msg('old', 'yesterday', Date.now() - 24 * 3600 * 1000), msg('new', 'just now')];
@@ -75,4 +74,80 @@ test('first run: an empty first read (relays timing out) does not end the bootst
   relay.next = [msg('old', 'yesterday', Date.now() - 24 * 3600 * 1000), msg('new', 'just now')];
   await bridge._pollOnce();
   assert.deepEqual(delivered, ['just now']);
+});
+
+const HOUR = 3600 * 1000;
+const DAY = 24 * HOUR;
+
+async function quietly(fn) {
+  const warn = console.warn, lines = [];
+  console.warn = (...a) => lines.push(a.join(' '));
+  try { await fn(); } finally { console.warn = warn; }
+  return lines;
+}
+
+test('a new machine receives everything sent since it joined, however long it was off', async () => {
+  const relay = scriptedRelay();
+  relay.next = [48, 12, 2, 0.5].map((h) => msg(`h${h}`, `${h}h`, Date.now() - h * HOUR));
+  const { bridge, delivered } = bridgeWith(relay, { seenFile: tmpFile(), enrolledAt: Date.now() - 3 * DAY });
+  await bridge._pollOnce();
+  assert.deepEqual(delivered, ['48h', '12h', '2h', '0.5h']);
+});
+
+test('started once, received nothing, off for 10 days: what was sent meanwhile is delivered', async () => {
+  const seenFile = tmpFile();
+  const relay = scriptedRelay();
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() - 10 * DAY;
+    await bridgeWith(relay, { seenFile }).bridge._pollOnce();
+  } finally { Date.now = realNow; }
+  assert.ok(fs.existsSync(seenFile), 'written on the first start, before any message');
+  relay.next = [msg('a', 'while off', Date.now() - 9 * DAY)];
+  const { bridge, delivered } = bridgeWith(relay, { seenFile });
+  await bridge._pollOnce();
+  assert.deepEqual(delivered, ['while off']);
+});
+
+test('what is too old to deliver is logged, once, and stays undelivered after a restart', async () => {
+  const seenFile = tmpFile();
+  const relay = scriptedRelay();
+  relay.next = [msg('old', 'before joining', Date.now() - 5 * DAY)];
+  const first = bridgeWith(relay, { seenFile, enrolledAt: Date.now() - DAY });
+  const lines = await quietly(async () => { await first.bridge._pollOnce(); await first.bridge._pollOnce(); });
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /not delivering 1 stored message.*LocalAgentSociety@ba-mac -> System/);
+  const second = bridgeWith(relay, { seenFile });
+  await quietly(() => second.bridge._pollOnce());
+  assert.deepEqual([...first.delivered, ...second.delivered], []);
+});
+
+test('a delivered message still on the relay after its seen key expired is not delivered again', async () => {
+  const seenFile = tmpFile();
+  const ts = Date.now() - 40 * DAY;
+  fs.writeFileSync(seenFile, JSON.stringify({ seen: { 'id:old': ts } }));
+  const relay = scriptedRelay();
+  relay.next = [msg('old', 'forty days ago', ts), msg('new', 'now')];
+  const { bridge, delivered } = bridgeWith(relay, { seenFile });
+  await quietly(async () => {
+    await bridge._pollOnce(); // saves, which drops the expired key
+    await bridge._pollOnce();
+    await bridgeWith(relay, { seenFile }).bridge._pollOnce();
+  });
+  assert.deepEqual(delivered, ['now']);
+  assert.ok(!fs.readFileSync(seenFile, 'utf8').includes('id:old'));
+});
+
+test('polled while the local broker connection is down: delivered after it reconnects', async () => {
+  const relay = scriptedRelay();
+  relay.next = [msg('a', 'hello')];
+  const sent = [];
+  const bridge = new VortexRelayBridge({ envName: 'uy-mac', relay, seenFile: tmpFile() });
+  bridge.localClient = { connected: false, send: (to, text) => sent.push([to, text]) };
+  await bridge._pollOnce();
+  assert.deepEqual(sent, []);
+  bridge.localClient.connected = true;
+  await bridge._pollOnce();
+  await bridge._pollOnce();
+  assert.deepEqual(sent, [['System', 'hello']]);
 });

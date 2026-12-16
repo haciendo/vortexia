@@ -37,7 +37,7 @@ export async function publishDirectory(relay, envName, agents) {
  * @param {import('./relay.js').Relay} relay
  * @param {string[]} envNames - every environment expected to publish a
  *   directory file, this one included
- * @returns {Promise<{entries: Array<{envName: string, agentName: string, scopeText: string}>, collisions: Map<string, string[]>, failures: string[]}>}
+ * @returns {Promise<{entries: Array<{envName: string, agentName: string, scopeText: string}>, collisions: Map<string, string[]>, failures: string[], missing: string[]}>}
  *   `collisions` maps a bare agentName to the list of envNames that both
  *   claim it — same name, different environments, same as two colleagues
  *   who happen to share a job title on different machines (e.g. "System"
@@ -49,11 +49,14 @@ export async function publishDirectory(relay, envName, agents) {
  *   this cycle," not "this environment has no agents" (see
  *   VortexRelayBridge.syncDirectory, which falls back to the previous
  *   cycle's entries for a failed envName rather than dropping it).
+ *   `missing` lists envNames whose read answered but found no file — never
+ *   published, or the machine is offline (a Nostr query then returns nothing).
  */
 export async function mergeDirectories(relay, envNames) {
   const entries = [];
   const byName = new Map();
   const failures = [];
+  const missing = [];
 
   for (const envName of envNames) {
     let snapshot;
@@ -74,6 +77,8 @@ export async function mergeDirectories(relay, envNames) {
       failures.push(envName);
       continue;
     }
+    // A published roster is an object; an empty array is a relay with no such file.
+    if (Array.isArray(snapshot) && !snapshot.length) missing.push(envName);
     const agents = Array.isArray(snapshot) ? snapshot : snapshot?.agents;
     if (!Array.isArray(agents)) continue;
 
@@ -93,7 +98,7 @@ export async function mergeDirectories(relay, envNames) {
     if (envs.length > 1) collisions.set(name, envs);
   }
 
-  return { entries, collisions, failures };
+  return { entries, collisions, failures, missing };
 }
 
 /**

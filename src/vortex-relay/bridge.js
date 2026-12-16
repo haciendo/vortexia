@@ -32,9 +32,18 @@ export const VORTEX_RELAY_KIND = 'vortex-relay-intent';
 // exact name is exact, it doesn't need a semantic match.
 export const VORTEX_RELAY_DIRECT_KIND = 'vortex-relay-direct';
 
-const SEEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+// Relays keep messages longer than this (damus still had ours after months),
+// so a message older than the TTL is never delivered: its key may already
+// have been dropped from the seen-set, and it would arrive a second time.
+const SEEN_TTL_MS = 30 * DAY_MS;
+// Keys outlive the messages they identify, so a sender whose clock runs
+// ahead can't have its message repeated in the gap.
+const SEEN_KEEP_MS = SEEN_TTL_MS + 2 * DAY_MS;
 const SEEN_MAX = 5000;
 const SEEN_BOOTSTRAP_WINDOW_MS = 10 * 60 * 1000;
+// A peer may add this machine, and write to it, before this machine adds the peer back.
+const ENROLL_MARGIN_MS = DAY_MS;
 
 /** Identity of a relay message: its id, or (older senders without one) its full content. */
 export function relayMessageKey(m) {
@@ -72,6 +81,9 @@ export class VortexRelayBridge {
    * `seenFile` (optional): where the ids of relay messages already delivered
    * are kept across restarts — see _pollOnce. Without it the seen-set lives
    * in memory only (tests).
+   * `enrolledAt` (optional): ms when this machine joined (its first paired
+   * environment). With no seenFile on disk yet, stored messages since then
+   * are delivered; unknown, only those of the last few minutes are.
    */
   get envNames() {
     return typeof this._envNames === 'function' ? this._envNames() : this._envNames;
@@ -81,7 +93,7 @@ export class VortexRelayBridge {
     this._envNames = value;
   }
 
-  constructor({ envName, relay, directory = [], envNames, matchOpts = {}, transportPins = {}, seenFile = null, directCredentialsFor = null }) {
+  constructor({ envName, relay, directory = [], envNames, matchOpts = {}, transportPins = {}, seenFile = null, enrolledAt = null, directCredentialsFor = null }) {
     // Signs this environment in to a LAN peer's broker (auth.js); null = no credentials.
     this.directCredentialsFor = directCredentialsFor;
     this.envName = envName;
@@ -106,6 +118,12 @@ export class VortexRelayBridge {
     // System@uy-mac 9+ times, 2026-09-30). Persisted, because a restart
     // used to start the cursor at -1 and replay the whole store.
     this.seenFile = seenFile;
+    this.enrolledAt = enrolledAt;
+    // Messages older than this are not delivered (first run); persisted in
+    // seenFile, so it holds across restarts and empty reads. null = no limit.
+    this._since = null;
+    // Keys already reported as too old to deliver, so each is logged once per run.
+    this._reportedOld = new Set();
     this._seen = this._loadSeen();
     // What resolveDirectoryName() searches — starts as the static seed,
     // widened by syncDirectory() once it's run at least once.
@@ -368,7 +386,7 @@ export class VortexRelayBridge {
     // most-recently-STARTED call's result ever win, regardless of finish
     // order.
     const generation = ++this._syncGeneration;
-    const { entries, collisions, failures } = await mergeDirectories(this.relay, this.envNames);
+    const { entries, collisions, failures, missing } = await mergeDirectories(this.relay, this.envNames);
     if (generation !== this._syncGeneration) {
       // A newer syncDirectory() call has since started — its result (once
       // it lands) is what should win, not this now-stale one. Bail out
@@ -402,6 +420,10 @@ export class VortexRelayBridge {
         entries.push(...stale);
       }
     }
+    // No file found for an environment that had one: offline, a Nostr read
+    // returns nothing instead of throwing. Keep what we knew (a roster
+    // really emptied is a published file with no agents, not a missing one).
+    for (const envName of missing) entries.push(...this._mergedEntries.filter((e) => e.envName === envName && !this.directory.includes(e)));
     // Static seed entries (if any) stay available too, e.g. for tests that
     // never call publishSelf/syncDirectory against a real relay directory.
     this._mergedEntries = [...this.directory, ...entries];
@@ -418,12 +440,17 @@ export class VortexRelayBridge {
    */
   _publishLocalDirectory() {
     const mqtt = this.localClient?.mqttClient;
-    if (!mqtt) return;
+    // Disconnected (the Mac slept): a publish now is lost. The next sync retries.
+    if (!mqtt || mqtt.connected === false) return;
     const entries = this._mergedEntries.map(({ envName, agentName, scopeText, color }) => ({ envName, agentName, scopeText, ...(color ? { color } : {}) }));
     const signature = JSON.stringify(entries);
-    if (signature === this._lastLocalDirectory) return;
+    // A new client means a reconnect: republish, the last one may not have arrived.
+    if (signature === this._lastLocalDirectory && mqtt === this._lastDirectoryClient) return;
     this._lastLocalDirectory = signature;
-    mqtt.publish(LOCAL_DIRECTORY_TOPIC, JSON.stringify({ envName: this.envName, updatedAt: Date.now(), entries }), { qos: 1, retain: true });
+    this._lastDirectoryClient = mqtt;
+    mqtt.publish(LOCAL_DIRECTORY_TOPIC, JSON.stringify({ envName: this.envName, updatedAt: Date.now(), entries }), { qos: 1, retain: true }, (err) => {
+      if (err) this._lastLocalDirectory = null;
+    });
   }
 
   /**
@@ -528,48 +555,80 @@ export class VortexRelayBridge {
     const messages = await this.relay.readFile(this.outboxFileFor(this.envName));
     if (!Array.isArray(messages)) return;
     let changed = false;
-    for (const m of messages) {
-      const key = relayMessageKey(m);
-      if (this._seen.has(key)) continue;
-      this._seen.set(key, Date.now());
-      changed = true;
-      // First run with a seen file configured but none on disk yet (i.e.
-      // the upgrade from the position cursor): the store may hold days of
-      // already-delivered messages — only the recent ones may still be new.
-      if (this._bootstrapCutoff && (m?.ts ?? 0) < this._bootstrapCutoff) continue;
-      this._deliverLocally(m);
+    const tooOld = [];
+    try {
+      for (const m of messages) {
+        const key = relayMessageKey(m);
+        if (this._seen.has(key)) continue;
+        if (this._isTooOld(m)) {
+          if (!this._reportedOld.has(key)) tooOld.push(m);
+          this._reportedOld.add(key);
+          continue;
+        }
+        // The broker connection drops when the Mac sleeps: leave the rest
+        // unseen, the next poll after the gateway reconnects delivers them.
+        if (this.localClient?.connected === false) break;
+        try {
+          this._deliverLocally(m);
+        } catch (err) {
+          if (this.localClient?.connected === false) break;
+          // Undeliverable (malformed): retrying every poll would never help.
+          console.error(`[vortex-relay:${this.envName}] dropped undeliverable message ${key}: ${err.message}`);
+        }
+        this._seen.set(key, Date.now());
+        changed = true;
+      }
+    } finally {
+      if (changed) this._saveSeen();
     }
-    // Keep the first-run cutoff until a read actually returned something: an
-    // empty first read may just be every relay timing out.
-    if (messages.length) this._bootstrapCutoff = null;
-    if (changed) this._saveSeen();
+    if (tooOld.length) this._logTooOld(tooOld);
+  }
+
+  _isTooOld(m) {
+    const ts = m?.ts;
+    if (this._since && (ts ?? 0) < this._since) return true;
+    return typeof ts === 'number' && ts < Date.now() - SEEN_TTL_MS;
+  }
+
+  _logTooOld(messages) {
+    const when = (ts) => (typeof ts === 'number' ? new Date(ts).toISOString() : 'no date');
+    const shown = messages.slice(0, 10).map((m) => `${m?.from}@${m?.routedFrom} -> ${(m?.agentNames ?? []).join('+')} (${when(m?.ts)})`);
+    const more = messages.length > shown.length ? `, and ${messages.length - shown.length} more` : '';
+    const since = this._since ? ` or from before ${when(this._since)}` : '';
+    console.warn(`[vortex-relay:${this.envName}] not delivering ${messages.length} stored message(s) older than ${SEEN_TTL_MS / DAY_MS} days${since}: ${shown.join(', ')}${more}`);
   }
 
   _loadSeen() {
     const seen = new Map();
-    this._bootstrapCutoff = null;
     if (!this.seenFile) return seen;
     try {
       const data = JSON.parse(fs.readFileSync(this.seenFile, 'utf8'));
       for (const [k, t] of Object.entries(data?.seen ?? {})) seen.set(k, t);
+      if (typeof data?.since === 'number') this._since = data.since;
     } catch (err) {
-      if (err.code === 'ENOENT') this._bootstrapCutoff = Date.now() - SEEN_BOOTSTRAP_WINDOW_MS;
-      else console.warn(`[vortex-relay:${this.envName}] relay seen-set ${this.seenFile} unreadable (${err.message}) — starting empty`);
+      if (err.code === 'ENOENT') {
+        // First run. Write the file now, not on the first message: a machine
+        // that had received nothing looked new on every start, and dropped
+        // whatever was sent while it was off.
+        this._since = this.enrolledAt ? this.enrolledAt - ENROLL_MARGIN_MS : Date.now() - SEEN_BOOTSTRAP_WINDOW_MS;
+        this._seen = seen;
+        this._saveSeen();
+      } else console.warn(`[vortex-relay:${this.envName}] relay seen-set ${this.seenFile} unreadable (${err.message}) — starting empty`);
     }
     return seen;
   }
 
   _saveSeen() {
     if (!this.seenFile) return;
-    // Bounded: drop entries past the TTL, then the oldest beyond the cap.
-    const cutoff = Date.now() - SEEN_TTL_MS;
+    // Bounded: drop entries past their keep time, then the oldest beyond the cap.
+    const cutoff = Date.now() - SEEN_KEEP_MS;
     let entries = [...this._seen].filter(([, t]) => t >= cutoff);
     if (entries.length > SEEN_MAX) entries = entries.sort((a, b) => a[1] - b[1]).slice(-SEEN_MAX);
     this._seen = new Map(entries);
     try {
       fs.mkdirSync(path.dirname(this.seenFile), { recursive: true });
       const tmp = `${this.seenFile}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ seen: Object.fromEntries(entries) }));
+      fs.writeFileSync(tmp, JSON.stringify({ ...(this._since ? { since: this._since } : {}), seen: Object.fromEntries(entries) }));
       fs.renameSync(tmp, this.seenFile);
     } catch (err) {
       console.warn(`[vortex-relay:${this.envName}] could not write relay seen-set ${this.seenFile}: ${err.message}`);
