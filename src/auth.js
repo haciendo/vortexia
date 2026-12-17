@@ -117,6 +117,21 @@ export class BrokerAuthenticator {
     };
   }
 
+  /**
+   * A signed-in machine publishing straight into one of our agents' inboxes
+   * (the LAN path of a vortexia from before acks): its rules must allow the
+   * pair, as on the relay path. Its own bridge hand-off, `<env>-gateway`,
+   * is checked by the bridge, which can answer.
+   */
+  allowsInboxPublish(client, agentName, payload) {
+    const friend = client?.vxFriend;
+    if (!friend || friend.role !== 'env' || !this.friends?.allows || agentName === `${this.envName}-gateway`) return true;
+    let from = '';
+    try { from = String(JSON.parse(payload.toString())?.from ?? ''); } catch { /* not an envelope */ }
+    const remote = from.split('/')[0].split('@')[0];
+    return this.friends.allows(friend.envName, agentName, remote);
+  }
+
   /** True when a non-loopback client may use this control topic (never, in enforce mode). */
   allowsControl(client) {
     return this.mode !== 'enforce' || isLoopback(remoteAddressOf(client));

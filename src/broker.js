@@ -5,7 +5,7 @@ import Aedes from 'aedes';
 import { createServer } from 'aedes-server-factory';
 import { logger } from './logger.js';
 import { MailboxPersistence, DEFAULT_MAILBOX_CAP, DEFAULT_MAILBOX_TTL_MS } from './mailbox.js';
-import { mailboxClientId, mailboxOwnerOf, parseInboxTopic, sessionTopic, MAILBOX_DROP_TOPIC, MAILBOX_DROP_RESULT_TOPIC, PATHS_TOPIC } from './topics.js';
+import { mailboxClientId, mailboxOwnerOf, parseInboxTopic, parseSessionInboxTopic, sessionTopic, MAILBOX_DROP_TOPIC, MAILBOX_DROP_RESULT_TOPIC, PATHS_TOPIC } from './topics.js';
 import {
   bindWithPolicy,
   readStickyPorts,
@@ -98,6 +98,11 @@ export async function startBroker({
         return cb(new Error('env signal must carry the sender\'s own envName'));
       }
       const agentName = parseInboxTopic(packet.topic);
+      const target = agentName ?? parseSessionInboxTopic(packet.topic)?.name;
+      if (authenticator && target && !authenticator.allowsInboxPublish(client, target, packet.payload)) {
+        logger?.warn?.(`[vortexia] refused a LAN message from ${client.vxFriend.envName} to ${target}: not allowed by its rules`);
+        return cb(new Error(`not allowed by this machine's rules for ${client.vxFriend.envName}`));
+      }
       if (!agentName) return cb(null);
       persistence.ensureMailbox(agentName, (err, created) => {
         // A brand-new mailbox gets its retained session state right away,

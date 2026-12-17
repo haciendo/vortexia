@@ -21,6 +21,30 @@ export const FRIENDS_TOPIC = 'vortex-relay/friends';
 
 const HEX_PUBKEY = /^[0-9a-f]{64}$/;
 const ROLES = new Set(['env', 'device']);
+const RULE_NAME = /^(\*|[^\s/@,:#+|*]+)$/;
+
+/** Everyone with everyone: what an env friend has until its rules are set (ADR LAS-0011 §2). */
+export const OPEN_RULES = Object.freeze([Object.freeze({ local: '*', remote: '*' })]);
+
+/** Validated copy of a rules list, or throws. `[]` is valid: linked but silent. */
+export function normalizeRules(rules) {
+  if (!Array.isArray(rules)) throw new Error('rules must be an array of {local, remote}');
+  const seen = new Set();
+  const out = [];
+  for (const r of rules) {
+    const local = String(r?.local ?? '').trim();
+    const remote = String(r?.remote ?? '').trim();
+    if (!RULE_NAME.test(local) || !RULE_NAME.test(remote)) throw new Error(`invalid rule ${JSON.stringify(r)}: local and remote are an agent name or "*"`);
+    const key = `${local}\n${remote}`;
+    if (!seen.has(key)) { seen.add(key); out.push({ local, remote }); }
+  }
+  return out;
+}
+
+/** Do `rules` let this machine's `local` and the friend's `remote` exchange messages? */
+export function rulesAllow(rules, local, remote) {
+  return (rules ?? OPEN_RULES).some((r) => (r.local === '*' || r.local === local) && (r.remote === '*' || r.remote === remote));
+}
 
 /** Parse "envName:pubkeyHex,envName2:pubkeyHex2" (VORTEXIA_NOSTR_PEERS). */
 export function parsePeersEnv(value = '') {
@@ -132,7 +156,7 @@ export class FriendsStore {
    * replaces it and clears any revocation). Throws on invalid input or when
    * the pubkey already belongs to a different active friend.
    */
-  add({ envName, pubkey, role = 'env', label }) {
+  add({ envName, pubkey, role = 'env', label, rules }) {
     if (!envName || /[\s/@,:#+]/.test(envName)) throw new Error(`invalid envName "${envName}"`);
     const pk = String(pubkey || '').toLowerCase();
     if (!HEX_PUBKEY.test(pk)) throw new Error('pubkey must be 64 hex characters (x-only secp256k1)');
@@ -140,7 +164,10 @@ export class FriendsStore {
     const clash = this.active().find((f) => f.pubkey === pk && f.envName !== envName);
     if (clash) throw new Error(`pubkey already belongs to friend "${clash.envName}"`);
     this._reload();
-    const friend = { envName, pubkey: pk, role, label: label || envName, addedAt: this.now(), revokedAt: null };
+    // Re-pairing the same machine keeps the rules it had, unless new ones come with it.
+    const before = this._fileFriends.find((f) => f.envName === envName && f.role === 'env');
+    const kept = rules !== undefined ? normalizeRules(rules) : before?.rules;
+    const friend = { envName, pubkey: pk, role, label: label || envName, addedAt: this.now(), revokedAt: null, ...(role === 'env' && kept ? { rules: kept } : {}) };
     this._write([...this._fileFriends.filter((f) => f.envName !== envName), friend]);
     return friend;
   }
@@ -154,6 +181,37 @@ export class FriendsStore {
     const revoked = { ...rest, revokedAt: this.now() };
     this._write([...this._fileFriends.filter((f) => f.envName !== envName), revoked]);
     return revoked;
+  }
+
+  /** Replace an env friend's rules (file entry or seed). Returns the friend, or null if unknown. */
+  setRules(envName, rules) {
+    const clean = normalizeRules(rules);
+    const current = this.get(envName);
+    if (!current) return null;
+    if (current.role !== 'env') throw new Error(`rules are for machines; ${envName} is a ${current.role}`);
+    this._reload();
+    const { source, ...rest } = current;
+    this._write([...this._fileFriends.filter((f) => f.envName !== envName), { ...rest, rules: clean }]);
+    return this.get(envName);
+  }
+
+  /** An env friend's rules: everyone with everyone when it has none yet. Null for unknown or revoked. */
+  rulesOf(envName) {
+    const f = this.get(envName);
+    if (!f || f.revokedAt || f.role !== 'env') return null;
+    return f.rules ?? OPEN_RULES;
+  }
+
+  /**
+   * May this machine's agent `local` and `remote` at `envName` exchange
+   * messages? An environment that isn't a friend (reached through
+   * VORTEXIA_RELAY_ENV_NAMES alone) has no rules here: allowed, as before.
+   */
+  allows(envName, local, remote) {
+    const f = this.get(envName);
+    if (!f) return true;
+    if (f.revokedAt || f.role !== 'env') return false;
+    return rulesAllow(f.rules ?? OPEN_RULES, local, remote);
   }
 
   rename(envName, label) {
@@ -172,8 +230,11 @@ export class FriendsStore {
 
   /** What other local processes may see (retained vortex-relay/friends): no keys. */
   toPublic() {
-    return this.list().map(({ envName, role, label, addedAt, revokedAt, lastSeen }) => ({
+    return this.list().map(({ envName, role, label, addedAt, revokedAt, lastSeen, rules, pubkey }) => ({
       envName, role, label, addedAt, revokedAt, ...(lastSeen ? { lastSeen } : {}),
+      // A fingerprint is safe to show; it is what people compare.
+      ...(pubkey ? { fingerprint: pubkey.slice(0, 16).toUpperCase().match(/.{4}/g).join('·') } : {}),
+      ...(role === 'env' ? { rules: rules ?? OPEN_RULES } : {}),
     }));
   }
 }

@@ -323,6 +323,52 @@ goes straight to the agent's inbox as `vortex-relay-delivery`; there, a
 repeat after a lost confirmation can still arrive twice, with the same `id`.
 An older version delivers an ack to no one, because `agentNames` is empty.
 
+## Trusted machines: invitations and rules
+
+LAS's ADR 0011. Control topics on the local broker (loopback only, like every
+`vortexia/control/*`); each answer goes to `<topic>/result` with the
+request's `id`.
+
+| Topic | Request | Answer |
+|---|---|---|
+| `vortexia/control/pair/start` | `{id, role: "env", ttlMs?, autoAccept?, rules?, label?}` | `{id, ok, sessionId, uri, expiresAt}` |
+| `vortexia/control/pair/redeem` | `{id, uri, label?, rules?}` | `{id, ok, envName, state, fingerprint}` or `{id, ok: false, error}` |
+| `vortexia/control/friends/rules` | `{id, envName, rules}` | `{id, ok, envName, rules}` |
+
+- **Invitation** (`role: "env"`): up to 24 h, which is also its default
+  (a phone's stays at 15 min). Kept in `data/pair-invitations.json`, so it
+  survives restarts. With `autoAccept: true` a valid token is the consent:
+  the machine is added with no `pair/decide`. `rules` become the new
+  friend's rules; omitted, everyone with everyone. The `uri` carries its
+  expiry (`x=`).
+- **Redeem**: sends a signed, encrypted `PAIR_REQUEST` over the relays and
+  to every LAN address in the code, and adds the inviter as an `env` friend
+  (with `rules`, if given) when its `PAIR_ACK` arrives. `state: "paired"`
+  if that happened within ~20 s; `"waiting"` if not (the inviter may be
+  off): the join is kept in `data/pair-joins.json` until the answer or the
+  code's expiry, and its outcome goes to `vortexia/pair/events` as
+  `{type: "joined" | "join-rejected" | "join-failed" | "join-expired", envName}`.
+  The relay path needs the device relay link (on unless
+  `VORTEXIA_DEVICE_RELAY=0`).
+- **Rules**: `[{local, remote}]`, an agent name or `"*"` on each side; `[]`
+  is linked but silent. An `env` friend without rules has
+  `[{"local": "*", "remote": "*"}]`. Phones have none. They are listed in
+  the retained `vortex-relay/friends`, with each friend's `fingerprint`.
+- **Enforcement**, both ways, in vortex-relay: a message from my `L` to
+  `R@friend` leaves only if my rules for `friend` allow `(L, R)`, checked
+  when sent and again when it leaves the outbox; a message from `R@friend`
+  to my `L` is delivered only if my rules allow it. A refused message is
+  acknowledged (so it isn't sent again) and answered: the sender's agent
+  gets a `vortex-relay-direct-error` naming the machine and the pair. The
+  answer travels as a routed message with `refusalOf: <id>`, and is passed
+  on only for an id this machine sent there (since its last start). A
+  machine on an older version publishing straight into an agent's inbox
+  over the LAN is refused by the broker under the same rules, if it signed
+  in; with `VORTEXIA_BROKER_AUTH=warn` a LAN client that doesn't sign in is
+  still let in, unchecked.
+- The sender is the bare agent name in `from`: a message from someone who
+  isn't an agent (`human`, `external`) only passes a rule with `local: "*"`.
+
 ## Env signals (machine to machine)
 
 A small JSON object from this environment to a paired one, with no agent and

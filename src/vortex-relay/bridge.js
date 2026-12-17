@@ -59,6 +59,7 @@ const ACK_BATCH = 500; // ids per ack, well under NIP-44's 64 KB
 // A live machine republishes its directory every 5 min; a longer gap means it was away.
 const AWAY_MS = 11 * 60 * 1000;
 
+const SENT_MAX = 10_000;
 const NOTICE_EVERY_MS = 60 * 60 * 1000; // per sender and address
 const NOTICE_MAX_NAMES = 50;
 
@@ -72,6 +73,17 @@ function editDistance(a, b) {
     row = next;
   }
   return row[b.length];
+}
+
+/** `System`, from `System@uy-mac` or `System/shell`. */
+function bareName(name) {
+  return String(name ?? '').split('/')[0].split('@')[0];
+}
+
+function refusalText(here, there, local, remote, { theirs = false } = {}) {
+  return theirs
+    ? `${here} refused this message: its rules for ${there} don't let ${local} (on ${here}) and ${remote} (on ${there}) exchange messages`
+    : `not sent: ${here}'s rules for ${there} don't let ${local} and ${remote}@${there} exchange messages`;
 }
 
 function writeAtomic(file, data) {
@@ -124,7 +136,7 @@ export class VortexRelayBridge {
     this._envNames = value;
   }
 
-  constructor({ envName, relay, directory = [], envNames, matchOpts = {}, transportPins = {}, seenFile = null, enrolledAt = null, directCredentialsFor = null, outboxDir = null, directoryCacheFile = null, ackDelayMs = ACK_DELAY_MS, outboxOpts = {} }) {
+  constructor({ envName, relay, directory = [], envNames, matchOpts = {}, transportPins = {}, seenFile = null, enrolledAt = null, directCredentialsFor = null, outboxDir = null, directoryCacheFile = null, ackDelayMs = ACK_DELAY_MS, outboxOpts = {}, allows = () => true }) {
     // Signs this environment in to a LAN peer's broker (auth.js); null = no credentials.
     this.directCredentialsFor = directCredentialsFor;
     this.envName = envName;
@@ -150,6 +162,12 @@ export class VortexRelayBridge {
     // used to start the cursor at -1 and replay the whole store.
     this.seenFile = seenFile;
     this.enrolledAt = enrolledAt;
+    // (env, localAgent, remoteAgent) => boolean: the friend's rules (ADR
+    // LAS-0011 §2), checked where a message leaves and where one arrives.
+    this.allows = allows;
+    // Ids of messages our agents sent to other machines, id -> {env, from, to}:
+    // a refusal is only believed for one of these.
+    this._sent = new Map();
     // Messages older than this are not delivered (first run); persisted in
     // seenFile, so it holds across restarts and empty reads. null = no limit.
     this._since = null;
@@ -318,11 +336,25 @@ export class VortexRelayBridge {
   }
 
   async _sendFromOutbox(envName, routed) {
+    const agent = routed.agentNames?.[0];
+    if (routed.from && agent && !routed.refusalOf && envName !== this.envName && !this.allows(envName, bareName(routed.from), agent)) {
+      this._tellSender(routed.from, refusalText(this.envName, envName, bareName(routed.from), agent), { to: `${agent}@${envName}`, failedId: routed.id });
+      return { done: true };
+    }
     const acks = this._peerAcks(envName);
     const via = await this._deliverToEnv(envName, routed);
     const direct = via !== 'relay';
     // Straight into the agent's inbox on its own broker is as far as it goes.
     return { done: acks === false || (direct && acks !== true), viaGateway: direct && acks === true };
+  }
+
+  /** A vortex-relay-direct-error for a local agent; false if the broker is unreachable. */
+  _tellSender(from, text, extra) {
+    if (!this.localClient || this.localClient.connected === false) return false;
+    try {
+      this.localClient.send(from, text, { kind: 'vortex-relay-direct-error', ...extra });
+      return true;
+    } catch { return false; }
   }
 
   /** Tell the sender a message is being given up on. False if it can't be told now. */
@@ -350,7 +382,14 @@ export class VortexRelayBridge {
         console.warn(`[vortex-relay:${this.envName}] local delivery failed (${err.message}) — kept in the outbox`);
       }
     }
+    this._rememberSent(envName, routed, to);
     await this.outbox.add(envName, routed, { to });
+  }
+
+  _rememberSent(envName, routed, to) {
+    if (!routed.id || !routed.from) return;
+    this._sent.set(routed.id, { env: envName, from: bareName(routed.from), sender: routed.from, to: to ?? `${routed.agentNames?.[0]}@${envName}` });
+    while (this._sent.size > SENT_MAX) this._sent.delete(this._sent.keys().next().value);
   }
 
   /** Send time, never repeated or going back: the receiver orders by it. */
@@ -370,8 +409,12 @@ export class VortexRelayBridge {
     if (envelope.kind !== VORTEX_RELAY_KIND) return;
 
     const targets = await pickTargets(envelope.intent, this._mergedEntries, this.matchOpts);
+    const refused = targets.filter((t) => t.envName !== this.envName && !this.allows(t.envName, bareName(envelope.from), t.agentName));
+    if (refused.length) {
+      this._replyDirectError(envelope, refused.map((t) => refusalText(this.envName, t.envName, bareName(envelope.from), t.agentName)).join('; '));
+    }
     // One message per agent, not per environment, so each is retried alone.
-    await Promise.all(targets.map((t) => this._dispatch(t.envName, {
+    await Promise.all(targets.filter((t) => !refused.includes(t)).map((t) => this._dispatch(t.envName, {
       id: crypto.randomUUID(),
       from: envelope.from,
       intent: envelope.intent,
@@ -482,6 +525,11 @@ export class VortexRelayBridge {
         envelope,
         `"${envelope.to}" exists in more than one environment — use one of: ${resolved.candidates.join(', ')}`,
       );
+      return;
+    }
+
+    if (resolved.envName !== this.envName && !this.allows(resolved.envName, bareName(envelope.from), resolved.agentName)) {
+      this._replyDirectError(envelope, refusalText(this.envName, resolved.envName, bareName(envelope.from), resolved.agentName));
       return;
     }
 
@@ -796,6 +844,7 @@ export class VortexRelayBridge {
       this.outbox.acknowledge(m.routedFrom, m.ackOf);
       return false;
     }
+    if (typeof m?.refusalOf === 'string') return this._receiveRefusal(m);
     const key = relayMessageKey(m);
     if (this._seen.has(key)) {
       this._queueAck(m, key);
@@ -809,13 +858,53 @@ export class VortexRelayBridge {
     // The broker connection drops when the Mac sleeps: leave it unseen, the
     // next poll after the gateway reconnects (or the sender's retry) delivers it.
     if (this.localClient?.connected === false) return null;
+    const remote = bareName(m.from);
+    const fromFriend = m.routedFrom && m.routedFrom !== this.envName;
+    const refused = fromFriend ? (m.agentNames ?? []).filter((a) => !this.allows(m.routedFrom, a, remote)) : [];
+    if (refused.length) this._refuse(m, refused, remote);
+    const allowed = refused.length ? { ...m, agentNames: m.agentNames.filter((a) => !refused.includes(a)) } : m;
     try {
-      this._deliverLocally(m);
+      if (allowed.agentNames?.length || !refused.length) this._deliverLocally(allowed);
     } catch (err) {
       if (this.localClient?.connected === false) return null;
       // Undeliverable (malformed): retrying every poll would never help.
       console.error(`[vortex-relay:${this.envName}] dropped undeliverable message ${key}: ${err.message}`);
     }
+    this._seen.set(key, Date.now());
+    this._queueAck(m, key);
+    return true;
+  }
+
+  /**
+   * Our rules don't let these local agents talk with `remote` at
+   * m.routedFrom: not delivered (still acknowledged, so it isn't sent again),
+   * and the sender gets an answer back by the same way messages go.
+   */
+  _refuse(m, agents, remote) {
+    console.warn(`[vortex-relay:${this.envName}] refused ${m.id} from ${remote}@${m.routedFrom} to ${agents.join(', ')}: not allowed by the rules for ${m.routedFrom}`);
+    if (!m.id || !m.from || !this._isLinked(m.routedFrom)) return;
+    this.outbox.add(m.routedFrom, {
+      id: crypto.randomUUID(),
+      refusalOf: m.id,
+      from: `vortex-relay`,
+      agentNames: [remote],
+      text: agents.map((a) => refusalText(this.envName, m.routedFrom, a, remote, { theirs: true })).join('; '),
+      routedFrom: this.envName,
+      ts: this._nextTs(),
+    }).catch((err) => console.error(`[vortex-relay:${this.envName}] could not send a refusal to ${m.routedFrom}:`, err));
+  }
+
+  /** A machine refused something we sent: tell the agent that sent it. Only for ids we sent there. */
+  _receiveRefusal(m) {
+    const key = relayMessageKey(m);
+    if (this._seen.has(key)) { this._queueAck(m, key); return false; }
+    const sent = this._sent.get(m.refusalOf);
+    if (!sent || sent.env !== m.routedFrom) {
+      console.warn(`[vortex-relay:${this.envName}] a refusal from ${m.routedFrom} for ${m.refusalOf}, which we didn't send there (or before a restart) — ignored`);
+    } else if (!this._tellSender(sent.sender, String(m.text ?? ''), { to: sent.to, failedId: m.refusalOf })) {
+      return null; // the broker is unreachable: next poll
+    }
+    this.outbox.acknowledge(m.routedFrom, [m.refusalOf]);
     this._seen.set(key, Date.now());
     this._queueAck(m, key);
     return true;

@@ -14,6 +14,7 @@ import { discoverLocalRoster } from './vortex-relay/localRoster.js';
 import { LanDiscovery } from './vortex-relay/lanDiscovery.js';
 import { FriendsStore, parsePeersEnv, FRIENDS_TOPIC, formatFriendCode, parseFriendCode, FRIEND_CODE_PREFIX } from './vortex-relay/friends.js';
 import { startFriendsControl } from './vortex-relay/control.js';
+import { MachineJoiner } from './vortex-relay/join.js';
 import { PairingManager } from './vortex-relay/pairing.js';
 import { DeviceGateway } from './vortex-relay/deviceGateway.js';
 import { DeviceRelayLink } from './vortex-relay/deviceRelay.js';
@@ -203,6 +204,8 @@ async function startVortexRelay(mqttPort, wsPort, wsServer = null) {
     outboxDir: dataFile(`relay-outbox-${envName}`),
     directoryCacheFile: dataFile(`relay-directory-${envName}.json`),
     enrolledAt: Number.isFinite(enrolledAt) ? enrolledAt : null,
+    // Which of our agents may talk with which of theirs (ADR LAS-0011 §2).
+    allows: (env, local, remote) => envFriends.allows(env, local, remote),
   }).attach(gateway);
   await gateway.register(`${envName}-gateway`, { mailbox: true });
   // The client never reconnects by itself (reconnectPeriod 0). Without
@@ -261,13 +264,17 @@ async function startVortexRelay(mqttPort, wsPort, wsServer = null) {
   // Pairing and the device gateway need this env's Nostr key (ADR 0001 §3, §9).
   let pairing = null;
   let deviceGateway = null;
+  let joiner = null;
   if (nostrSecretHex) {
     const secretKey = Buffer.from(nostrSecretHex, 'hex');
     pairing = new PairingManager({
       envName, secretKey, friends: friendsStore,
       endpoints: () => deviceEndpoints(wsPort),
       relays: nostrRelay ? nostrRelay.relayUrls : [],
+      // Machine invitations last up to 24 h: kept across restarts and `las update`.
+      stateFile: path.join(defaultDataDir(), 'pair-invitations.json'),
     });
+    joiner = new MachineJoiner({ envName, secretKey, friends: friendsStore, stateFile: path.join(defaultDataDir(), 'pair-joins.json'), logger });
     if (wsServer) {
       deviceGateway = new DeviceGateway({ envName, secretKey, friends: friendsStore, pairing, mqttPort, dataDir: defaultDataDir(), logger });
       await deviceGateway.start();
@@ -275,16 +282,21 @@ async function startVortexRelay(mqttPort, wsPort, wsServer = null) {
       logger.info(`[vortexia] device gateway on the WS port (${wsPort}): http://<lan>:${wsPort}/device/…${deviceGateway.dev ? ' — DEV MODE' : ''}`);
     }
   }
-  startFriendsControl({ mqttPort, store: friendsStore, pairing, onChange: friendsPublisher.refresh, logger });
+  startFriendsControl({ mqttPort, store: friendsStore, pairing, joiner, onChange: friendsPublisher.refresh, logger });
   // The phone away from home, with no LAN or Tailscale path (ADR 0001 §9.1).
   // Started after the friends control so it wraps pairing.onEvent last.
   if (deviceGateway && !/^(0|false|no|off)$/i.test(process.env.VORTEXIA_DEVICE_RELAY || '')) {
     const relays = nostrRelay ? nostrRelay.relayUrls : nostrRelaysFromEnv();
-    await new DeviceRelayLink({
+    const link = new DeviceRelayLink({
       gateway: deviceGateway, pairing, friends: friendsStore,
       secretKey: Buffer.from(nostrSecretHex, 'hex'), relays,
       stateFile: path.join(defaultDataDir(), 'device-relay-state.json'), logger,
-    }).start();
+    });
+    // The same link carries machine invitations both ways: a join's
+    // PAIR_REQUEST out, and the inviter's answer back.
+    link.joiner = joiner;
+    if (joiner) joiner.publish = (pubkey, payload) => link.publishTo(pubkey, payload);
+    await link.start();
   }
 
   // Machine-to-machine signals (mic-hold, …): LAN direct, Nostr ephemeral as backup.

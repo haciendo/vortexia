@@ -6,13 +6,19 @@
 // it `paired` (friend added, PAIR_ACK ready) or `rejected`. Past expiresAt,
 // an undecided session becomes `expired`. Tokens are burned on first use.
 //
-// State lives in memory: a restart drops pending sessions. That is
-// harmless, since the QR simply expires and is shown again.
+// A phone's session lives minutes, in memory. A machine invitation (role
+// env, ADR LAS-0011 §1) lives up to 24 h and is kept in `stateFile`, so a
+// restart or `las update` doesn't void a code already sent by chat; with
+// `autoAccept` its valid token is the consent and no human decides.
 
 import crypto from 'node:crypto';
+import { normalizeRules } from './friends.js';
+import fs from 'node:fs';
+import path from 'node:path';
 
 export const DEFAULT_PAIR_TTL_MS = 600_000;
 export const MAX_PAIR_TTL_MS = 900_000;
+export const MAX_ENV_PAIR_TTL_MS = 24 * 3_600_000;
 export const DEVICE_EVENT_KIND = 7879;
 
 /** "3F9A·C21E·77B0·4D18" — first 8 bytes of a pubkey, for humans to compare. */
@@ -20,12 +26,26 @@ export function fingerprint(pubkeyHex) {
   return String(pubkeyHex).slice(0, 16).toUpperCase().match(/.{4}/g).join('·');
 }
 
-export function buildPairUri({ envName, pubkey, token, role, lan = [], ts = [], relays = [] }) {
+export function buildPairUri({ envName, pubkey, token, role, lan = [], ts = [], relays = [], expiresAt = null }) {
   const q = new URLSearchParams({ env: envName, pk: pubkey, t: token, role });
+  if (expiresAt) q.set('x', String(expiresAt));
   if (lan.length) q.set('lan', lan.join(','));
   if (ts.length) q.set('ts', ts.join(','));
   if (relays.length) q.set('r', relays.join(','));
   return `vxpair:1?${q.toString()}`;
+}
+
+/** The fields of a `vxpair:` URI, or throws. */
+export function parsePairUri(uri) {
+  const m = /vxpair:1\?(\S+)/.exec(String(uri || '').trim());
+  if (!m) throw new Error('not a vxpair: code');
+  const q = new URLSearchParams(m[1]);
+  const list = (k) => (q.get(k) ? q.get(k).split(',').filter(Boolean) : []);
+  const out = { envName: q.get('env') || '', pubkey: (q.get('pk') || '').toLowerCase(), token: q.get('t') || '', role: q.get('role') || 'device', lan: list('lan'), ts: list('ts'), relays: list('r'), expiresAt: Number(q.get('x')) || null };
+  if (!out.envName || /[\s/@,:#+|]/.test(out.envName)) throw new Error('the code carries no valid machine name');
+  if (!/^[0-9a-f]{64}$/.test(out.pubkey)) throw new Error('the code carries no valid key');
+  if (!out.token) throw new Error('the code carries no token');
+  return out;
 }
 
 export class PairingManager {
@@ -39,7 +59,7 @@ export class PairingManager {
    * @param {(pending: object[]) => void} [opts.onPendingChange]
    * @param {(event: object) => void} [opts.onEvent] - paired/rejected/expired/cancelled
    */
-  constructor({ envName, secretKey, friends, endpoints = () => ({}), relays = [], now = Date.now, onPendingChange = () => {}, onEvent = () => {} }) {
+  constructor({ envName, secretKey, friends, endpoints = () => ({}), relays = [], now = Date.now, onPendingChange = () => {}, onEvent = () => {}, stateFile = null }) {
     this.envName = envName;
     this.secretKey = secretKey;
     this.friends = friends;
@@ -50,6 +70,32 @@ export class PairingManager {
     this.onEvent = onEvent;
     this.sessions = new Map();
     this._pubkey = null;
+    this.stateFile = stateFile;
+    this._load();
+  }
+
+  // Only machine invitations are kept: a phone's QR is on screen for minutes.
+  _load() {
+    if (!this.stateFile) return;
+    try {
+      const { sessions } = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
+      for (const s of sessions ?? []) if (s?.sessionId && s.expiresAt > this.now()) this.sessions.set(s.sessionId, s);
+    } catch (err) {
+      if (err.code !== 'ENOENT') console.warn(`[vortexia] pairing: ${this.stateFile} unreadable (${err.message}) — open invitations lost`);
+    }
+  }
+
+  _save() {
+    if (!this.stateFile) return;
+    const sessions = [...this.sessions.values()].filter((s) => s.role === 'env' && (s.state === 'waiting' || s.state === 'pending'));
+    try {
+      fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
+      const tmp = `${this.stateFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ sessions }), { mode: 0o600 });
+      fs.renameSync(tmp, this.stateFile);
+    } catch (err) {
+      console.warn(`[vortexia] pairing: could not save invitations: ${err.message}`);
+    }
   }
 
   async pubkey() {
@@ -57,15 +103,27 @@ export class PairingManager {
     return this._pubkey;
   }
 
-  async start({ role = 'device', label, ttlMs } = {}) {
+  /**
+   * @param {object} [opts]
+   * @param {'device'|'env'} [opts.role]
+   * @param {number} [opts.ttlMs] - up to 15 min for a device, 24 h for a machine (its default)
+   * @param {boolean} [opts.autoAccept] - machines only: a valid token is the consent
+   * @param {Array<{local: string, remote: string}>} [opts.rules] - machines only: the new friend's rules
+   */
+  async start({ role = 'device', label, ttlMs, autoAccept = false, rules } = {}) {
     if (!['device', 'env'].includes(role)) throw new Error('role must be device or env');
-    const ttl = Math.min(Math.max(Number(ttlMs) || DEFAULT_PAIR_TTL_MS, 30_000), MAX_PAIR_TTL_MS);
+    if (autoAccept && role !== 'env') throw new Error('autoAccept is for machine invitations (role env)');
+    const max = role === 'env' ? MAX_ENV_PAIR_TTL_MS : MAX_PAIR_TTL_MS;
+    const ttl = Math.min(Math.max(Number(ttlMs) || (role === 'env' ? MAX_ENV_PAIR_TTL_MS : DEFAULT_PAIR_TTL_MS), 30_000), max);
+    if (rules !== undefined && role !== 'env') throw new Error('rules are for machine invitations (role env)');
     const sessionId = crypto.randomUUID();
     const token = crypto.randomBytes(16).toString('base64url');
     const expiresAt = this.now() + ttl;
     const { lan = [], ts = [] } = this.endpoints() || {};
-    const uri = buildPairUri({ envName: this.envName, pubkey: await this.pubkey(), token, role, lan, ts, relays: this.relays });
-    this.sessions.set(sessionId, { sessionId, token, role, label, expiresAt, state: 'waiting', requester: null, reply: null });
+    const uri = buildPairUri({ envName: this.envName, pubkey: await this.pubkey(), token, role, lan, ts, relays: this.relays, ...(role === 'env' ? { expiresAt } : {}) });
+    const cleanRules = rules === undefined ? undefined : normalizeRules(rules);
+    this.sessions.set(sessionId, { sessionId, token, role, label, expiresAt, state: 'waiting', requester: null, reply: null, autoAccept: Boolean(autoAccept), ...(cleanRules ? { rules: cleanRules } : {}) });
+    this._save();
     return { sessionId, uri, expiresAt };
   }
 
@@ -76,6 +134,7 @@ export class PairingManager {
       const wasPending = s.state === 'pending';
       s.state = 'cancelled';
       s.token = null;
+      this._save();
       this.onEvent({ type: 'cancelled', sessionId });
       if (wasPending) this._emitPending();
     }
@@ -103,7 +162,13 @@ export class PairingManager {
     s.token = null; // single use, burned now
     s.state = 'pending';
     s.requester = { pubkey: event.pubkey, envName, label: payload.label || s.label || envName, requestedAt: this.now() };
-    this._emitPending();
+    this._save();
+    if (s.autoAccept) {
+      // The token proves the code reached them; whoever made it chose to send it.
+      this.decide(s.sessionId, true).catch((err) => console.warn(`[vortexia] pairing: accepting ${envName}: ${err.message}`));
+    } else {
+      this._emitPending();
+    }
     return s.sessionId;
   }
 
@@ -116,7 +181,7 @@ export class PairingManager {
     if (s.state !== 'pending') return { ok: false, error: `session is ${s.state}` };
     const { envName, pubkey, label } = s.requester;
     if (accept) {
-      this.friends.add({ envName, pubkey, role: s.role, label });
+      this.friends.add({ envName, pubkey, role: s.role, label, ...(s.rules ? { rules: s.rules } : {}) });
       s.state = 'paired';
       s.reply = await this._reply(pubkey, {
         type: 'PAIR_ACK', homeEnvName: this.envName, homePubkey: await this.pubkey(), role: s.role,
@@ -128,6 +193,7 @@ export class PairingManager {
       s.reply = await this._reply(pubkey, { type: 'PAIR_REJECT', homeEnvName: this.envName });
       this.onEvent({ type: 'rejected', sessionId, envName });
     }
+    this._save();
     this._emitPending();
     return { ok: true, envName };
   }
@@ -157,6 +223,7 @@ export class PairingManager {
         s.state = 'expired';
         s.token = null;
         this.onEvent({ type: 'expired', sessionId: s.sessionId, ...(s.requester ? { envName: s.requester.envName } : {}) });
+        this._save();
       }
       if (t > s.expiresAt + 3_600_000) this.sessions.delete(s.sessionId);
     }

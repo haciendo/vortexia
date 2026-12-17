@@ -84,6 +84,8 @@ export class DeviceRelayLink {
     this._sub = null;
     this._closed = false;
     this._state = this._loadState();
+    /** @type {import('./join.js').MachineJoiner|null} set by index.js */
+    this.joiner = null;
   }
 
   async start() {
@@ -193,6 +195,8 @@ export class DeviceRelayLink {
     }
 
     if (payload?.type === 'PAIR_REQUEST') return this._pairRequest(event, payload, ref);
+    // An answer from a machine we asked to join (join.js).
+    if (this.joiner?.handlePayload(event.pubkey, payload)) return;
 
     const friend = this.friends.byPubkey(event.pubkey);
     if (!friend || friend.role !== 'device') return; // strangers get no answer
