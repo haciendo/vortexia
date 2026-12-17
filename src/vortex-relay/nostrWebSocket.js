@@ -18,6 +18,12 @@ function guarded(Base) {
     close(...args) {
       if (this._vxClosing) return;
       this._vxClosing = true;
+      // `ws` (Node < 22): closing a socket still CONNECTING aborts the handshake and emits 'error' ("WebSocket was
+      // closed before the connection was established") on the next tick. nostr-tools closes a relay that timed out
+      // after it dropped its own handlers, so that error had no listener and killed the broker in a restart loop
+      // (ba-mac, 2026-12-17). A socket we close has nothing left to report.
+      if (typeof this.on === 'function') this.on('error', () => {});
+      else this.addEventListener?.('error', () => {});
       try {
         super.close(...args);
       } catch {

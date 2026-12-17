@@ -33,3 +33,21 @@ test('a SimplePool on an unreachable relay rejects the publish instead of crashi
   assert.equal(r.status, 'rejected');
   pool.destroy?.();
 });
+
+test('closing a ws socket that is still connecting does not crash the process (ba-mac, 2026-12-17)', async () => {
+  const { default: WS } = await import('ws');
+  const Guarded = _guardedWebSocket(WS);
+  const net = await import('node:net');
+  // A server that accepts the TCP connection and never answers the handshake: the socket stays CONNECTING.
+  const server = net.createServer(() => {}).listen(0);
+  await new Promise((r) => server.once('listening', r));
+  const ws = new Guarded(`ws://127.0.0.1:${server.address().port}`);
+  let crashed = null;
+  const onUncaught = (err) => { crashed = err; };
+  process.on('uncaughtException', onUncaught);
+  ws.close();
+  await new Promise((r) => setTimeout(r, 50));
+  process.off('uncaughtException', onUncaught);
+  server.close();
+  assert.equal(crashed, null);
+});
