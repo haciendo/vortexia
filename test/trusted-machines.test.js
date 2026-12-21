@@ -314,3 +314,73 @@ test('over Nostr, with the real relay links on both machines', async () => {
     assert.equal(pc.friends.get('ba-mac').pubkey, home.pubkey);
   } finally { homeLink.close(); pcLink.close(); }
 });
+
+test('a code can carry fields vortexia does not know (LAS adds a=<agent>)', async () => {
+  const { uri } = await inviterOf(side('ba-mac')).start({ role: 'env' });
+  assert.deepEqual(parsePairUri(`${uri}&a=Coach&zz=1`), parsePairUri(uri));
+});
+
+test('a code does not let its holder take the name of a machine already trusted', async () => {
+  const home = side('ba-mac'), uy = side('uy-mac'), impostor = side('uy-mac');
+  home.friends.add({ envName: 'uy-mac', pubkey: uy.pubkey });
+  const pairing = inviterOf(home);
+  const { uri } = await pairing.start({ role: 'env', autoAccept: true, rules: [{ local: 'Coach', remote: '*' }], rulesMode: 'merge' });
+  const join = (s) => new MachineJoiner({ envName: s.envName, secretKey: s.secretKey, friends: s.friends, fetchImpl: lanTo(pairing), logger: quiet }).redeem({ uri });
+  const r = await join(impostor);
+  assert.equal(r.ok, false);
+  assert.match(r.error, /already paired with another key/);
+  assert.equal(home.friends.get('uy-mac').pubkey, uy.pubkey);
+  assert.deepEqual(home.friends.rulesOf('uy-mac'), OPEN_RULES);
+  assert.equal((await join(side('javier'))).ok, true, 'the code was not spent');
+});
+
+test('nor does a code made by someone else replace a machine I already trust', async () => {
+  const uy = side('uy-mac'), impostor = side('uy-mac'), me = side('ba-mac');
+  me.friends.add({ envName: 'uy-mac', pubkey: uy.pubkey });
+  const pairing = inviterOf(impostor);
+  const { uri } = await pairing.start({ role: 'env', autoAccept: true });
+  const r = await new MachineJoiner({ envName: 'ba-mac', secretKey: me.secretKey, friends: me.friends, fetchImpl: lanTo(pairing), logger: quiet }).redeem({ uri });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /already paired with another key/);
+  assert.equal(me.friends.get('uy-mac').pubkey, uy.pubkey);
+  assert.equal(impostor.friends.get('ba-mac'), null, 'nothing was sent');
+});
+
+test('pairing a trusted machine again: rulesMode merge adds, replace (the default) replaces', async () => {
+  const A = { local: 'Coach', remote: '*' }, B = { local: 'System', remote: 'Joel' };
+  const pairAgain = async ({ mine, theirs, mode, before }) => {
+    const home = side('ba-mac'), pc = side('pc');
+    before?.(home, pc);
+    if (mine) home.friends.add({ envName: 'pc', pubkey: pc.pubkey, rules: mine });
+    if (theirs) pc.friends.add({ envName: 'ba-mac', pubkey: home.pubkey, rules: theirs });
+    const pairing = inviterOf(home);
+    const { uri, sessionId } = await pairing.start({ role: 'env', autoAccept: true, rules: [B], ...(mode ? { rulesMode: mode } : {}) });
+    const restarted = inviterOf(home); // the mode is kept with the invitation
+    assert.equal(restarted.status(sessionId).state, 'waiting');
+    const r = await new MachineJoiner({ envName: 'pc', secretKey: pc.secretKey, friends: pc.friends, fetchImpl: lanTo(restarted), logger: quiet }).redeem({ uri, rules: [B], ...(mode ? { rulesMode: mode } : {}) });
+    assert.equal(r.ok, true);
+    return [home.friends.rulesOf('pc'), pc.friends.rulesOf('ba-mac')];
+  };
+  // Only the inviter lost nothing; the joiner had been removed on its side.
+  assert.deepEqual((await pairAgain({ mine: [A], mode: 'merge' })), [[A, B], [B]]);
+  assert.deepEqual((await pairAgain({ mine: [A] })), [[B], [B]]);
+  // A machine open to everyone stays open.
+  const open = (home, pc) => home.friends.add({ envName: 'pc', pubkey: pc.pubkey });
+  assert.deepEqual((await pairAgain({ before: open, mode: 'merge' }))[0], [...OPEN_RULES, B]);
+  // What a removed machine used to be allowed does not come back.
+  const removed = (home, pc) => { home.friends.add({ envName: 'pc', pubkey: pc.pubkey }); home.friends.revoke('pc'); };
+  assert.deepEqual((await pairAgain({ before: removed, mode: 'merge' }))[0], [B]);
+});
+
+test('redeeming a code from a machine I already trust adds the rules on both sides', async () => {
+  const A = { local: 'Coach', remote: '*' }, B = { local: 'System', remote: 'Joel' };
+  const home = side('ba-mac'), pc = side('pc');
+  home.friends.add({ envName: 'pc', pubkey: pc.pubkey, rules: [A] });
+  pc.friends.add({ envName: 'ba-mac', pubkey: home.pubkey, rules: [A] });
+  const pairing = inviterOf(home);
+  const { uri } = await pairing.start({ role: 'env', autoAccept: true, rules: [B], rulesMode: 'merge' });
+  const r = await new MachineJoiner({ envName: 'pc', secretKey: pc.secretKey, friends: pc.friends, fetchImpl: lanTo(pairing), logger: quiet }).redeem({ uri, rules: [B], rulesMode: 'merge' });
+  assert.deepEqual([r.ok, r.state], [true, 'paired']);
+  assert.deepEqual(pc.friends.rulesOf('ba-mac'), [A, B]);
+  assert.deepEqual(home.friends.rulesOf('pc'), [A, B], 'the inviter hears about it too');
+});

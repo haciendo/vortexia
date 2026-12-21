@@ -26,10 +26,10 @@ export async function handlePairControl(pairing, topic, req, joiner = null) {
   try {
     if (topic === PAIR_REDEEM_TOPIC) {
       if (!joiner) return { id, ok: false, error: 'joining is not available here' };
-      return { id, ...(await joiner.redeem({ uri: req.uri, label: req.label, rules: req.rules })) };
+      return { id, ...(await joiner.redeem({ uri: req.uri, label: req.label, rules: req.rules, rulesMode: req.rulesMode })) };
     }
     if (topic === PAIR_START_TOPIC) {
-      const r = await pairing.start({ role: req.role || 'device', label: req.label, ttlMs: req.ttlMs, autoAccept: req.autoAccept === true, rules: req.rules });
+      const r = await pairing.start({ role: req.role || 'device', label: req.label, ttlMs: req.ttlMs, autoAccept: req.autoAccept === true, rules: req.rules, rulesMode: req.rulesMode });
       return { id, ok: true, ...r };
     }
     if (topic === PAIR_CANCEL_TOPIC) {

@@ -331,8 +331,8 @@ request's `id`.
 
 | Topic | Request | Answer |
 |---|---|---|
-| `vortexia/control/pair/start` | `{id, role: "env", ttlMs?, autoAccept?, rules?, label?}` | `{id, ok, sessionId, uri, expiresAt}` |
-| `vortexia/control/pair/redeem` | `{id, uri, label?, rules?}` | `{id, ok, envName, state, fingerprint}` or `{id, ok: false, error}` |
+| `vortexia/control/pair/start` | `{id, role: "env", ttlMs?, autoAccept?, rules?, rulesMode?, label?}` | `{id, ok, sessionId, uri, expiresAt}` |
+| `vortexia/control/pair/redeem` | `{id, uri, label?, rules?, rulesMode?}` | `{id, ok, envName, state, fingerprint}` or `{id, ok: false, error}` |
 | `vortexia/control/friends/rules` | `{id, envName, rules}` | `{id, ok, envName, rules}` |
 
 - **Invitation** (`role: "env"`): up to 24 h, which is also its default
@@ -350,6 +350,20 @@ request's `id`.
   `{type: "joined" | "join-rejected" | "join-failed" | "join-expired", envName}`.
   The relay path needs the device relay link (on unless
   `VORTEXIA_DEVICE_RELAY=0`).
+- **Pairing a trusted machine again** (same name, same key): `rulesMode`
+  says what `rules` do to the ones it has: `"replace"` (default) or
+  `"merge"`, which adds them, without repeats. It is applied when the code
+  is accepted, not when it is made. A revoked friend's old rules are never
+  merged back. On the redeeming side the rules change at once and the answer
+  is `state: "paired"`; the request is still sent, so the inviter applies
+  its own when it hears it.
+- **A code never changes the key of a trusted name**: if `envName` is an
+  active friend with another key, an `autoAccept` invitation and a redeem
+  are refused (`"…" is already paired with another key; remove it first`),
+  and the token stays unused. A machine reinstalled with a new key has to be
+  removed on the other side first.
+- Fields of the `uri` that vortexia doesn't know are ignored (LAS adds
+  `a=<agent>`).
 - **Rules**: `[{local, remote}]`, an agent name or `"*"` on each side; `[]`
   is linked but silent. An `env` friend without rules has
   `[{"local": "*", "remote": "*"}]`. Phones have none. They are listed in

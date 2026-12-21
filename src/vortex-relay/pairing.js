@@ -12,7 +12,7 @@
 // `autoAccept` its valid token is the consent and no human decides.
 
 import crypto from 'node:crypto';
-import { normalizeRules } from './friends.js';
+import { normalizeRules, checkRulesMode } from './friends.js';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -109,8 +109,10 @@ export class PairingManager {
    * @param {number} [opts.ttlMs] - up to 15 min for a device, 24 h for a machine (its default)
    * @param {boolean} [opts.autoAccept] - machines only: a valid token is the consent
    * @param {Array<{local: string, remote: string}>} [opts.rules] - machines only: the new friend's rules
+   * @param {'replace'|'merge'} [opts.rulesMode] - if it is already a friend when it accepts: replace its rules, or add to them
    */
-  async start({ role = 'device', label, ttlMs, autoAccept = false, rules } = {}) {
+  async start({ role = 'device', label, ttlMs, autoAccept = false, rules, rulesMode } = {}) {
+    const mode = checkRulesMode(rulesMode);
     if (!['device', 'env'].includes(role)) throw new Error('role must be device or env');
     if (autoAccept && role !== 'env') throw new Error('autoAccept is for machine invitations (role env)');
     const max = role === 'env' ? MAX_ENV_PAIR_TTL_MS : MAX_PAIR_TTL_MS;
@@ -122,7 +124,7 @@ export class PairingManager {
     const { lan = [], ts = [] } = this.endpoints() || {};
     const uri = buildPairUri({ envName: this.envName, pubkey: await this.pubkey(), token, role, lan, ts, relays: this.relays, ...(role === 'env' ? { expiresAt } : {}) });
     const cleanRules = rules === undefined ? undefined : normalizeRules(rules);
-    this.sessions.set(sessionId, { sessionId, token, role, label, expiresAt, state: 'waiting', requester: null, reply: null, autoAccept: Boolean(autoAccept), ...(cleanRules ? { rules: cleanRules } : {}) });
+    this.sessions.set(sessionId, { sessionId, token, role, label, expiresAt, state: 'waiting', requester: null, reply: null, autoAccept: Boolean(autoAccept), ...(cleanRules ? { rules: cleanRules, rulesMode: mode } : {}) });
     this._save();
     return { sessionId, uri, expiresAt };
   }
@@ -159,6 +161,9 @@ export class PairingManager {
     if (envName === this.envName) throw new Error('envName is this environment');
     const holder = this.friends.byPubkey(event.pubkey);
     if (holder && holder.envName !== envName) throw new Error(`this key is already paired as "${holder.envName}"`);
+    // Nobody looks at the key here, so a code can't take over a trusted name.
+    const conflict = s.autoAccept && this.friends.nameConflict(envName, event.pubkey);
+    if (conflict) throw new Error(conflict);
     s.token = null; // single use, burned now
     s.state = 'pending';
     s.requester = { pubkey: event.pubkey, envName, label: payload.label || s.label || envName, requestedAt: this.now() };
@@ -181,7 +186,7 @@ export class PairingManager {
     if (s.state !== 'pending') return { ok: false, error: `session is ${s.state}` };
     const { envName, pubkey, label } = s.requester;
     if (accept) {
-      this.friends.add({ envName, pubkey, role: s.role, label, ...(s.rules ? { rules: s.rules } : {}) });
+      this.friends.add({ envName, pubkey, role: s.role, label, ...(s.rules ? { rules: s.rules, rulesMode: s.rulesMode } : {}) });
       s.state = 'paired';
       s.reply = await this._reply(pubkey, {
         type: 'PAIR_ACK', homeEnvName: this.envName, homePubkey: await this.pubkey(), role: s.role,

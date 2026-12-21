@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { parsePairUri, encryptEventTo, openEvent } from './pairing.js';
-import { normalizeRules } from './friends.js';
+import { normalizeRules, checkRulesMode } from './friends.js';
 
 const DEFAULT_WAIT_MS = 20_000;
 const LAN_POLL_MS = 500;
@@ -36,27 +36,30 @@ export class MachineJoiner {
   }
 
   /**
-   * @param {{uri: string, label?: string, rules?: Array<{local: string, remote: string}>}} req
+   * @param {{uri: string, label?: string, rules?: Array<{local: string, remote: string}>, rulesMode?: 'replace'|'merge'}} req
    * @returns {Promise<{ok: true, envName: string, state: 'paired'|'waiting', fingerprint: string} | {ok: false, envName?: string, error: string}>}
    */
-  async redeem({ uri, label, rules } = {}) {
+  async redeem({ uri, label, rules, rulesMode } = {}) {
     let code;
     try { code = parsePairUri(uri); } catch (err) { return { ok: false, error: err.message }; }
     const { envName } = code;
     if (code.role !== 'env') return { ok: false, envName, error: 'this code pairs a phone, not a machine' };
     if (envName === this.envName) return { ok: false, envName, error: 'this code was made on this machine' };
     if (code.expiresAt && code.expiresAt < this.now()) return { ok: false, envName, error: 'the code has expired' };
+    const conflict = this.friends.nameConflict(envName, code.pubkey);
+    if (conflict) return { ok: false, envName, error: conflict };
+    const mode = checkRulesMode(rulesMode);
     const cleanRules = rules === undefined ? undefined : normalizeRules(rules);
     const fingerprint = code.pubkey.slice(0, 16).toUpperCase().match(/.{4}/g).join('·');
     const friend = this.friends.get(envName);
-    if (friend && !friend.revokedAt && friend.pubkey === code.pubkey) {
-      if (cleanRules) this.friends.setRules(envName, cleanRules);
-      return { ok: true, envName, state: 'paired', fingerprint };
-    }
+    // Already a friend here: its rules change now, and the request still goes
+    // out, for the inviter to apply its own (or to take us back if it removed us).
+    const known = Boolean(friend && !friend.revokedAt);
+    if (known && cleanRules) this.friends.setRules(envName, cleanRules, mode);
     const join = {
       envName, pubkey: code.pubkey, token: code.token, label: label || envName, lan: [...code.lan, ...code.ts],
       expiresAt: code.expiresAt || this.now() + FALLBACK_TTL_MS, startedAt: this.now(),
-      ...(cleanRules ? { rules: cleanRules } : {}),
+      ...(known ? { known } : cleanRules ? { rules: cleanRules, rulesMode: mode } : {}),
     };
     this._joins.set(join.pubkey, join);
     this._save();
@@ -72,6 +75,10 @@ export class MachineJoiner {
     const timeout = new Promise((resolve) => setTimeout(() => resolve({ ok: true, envName, state: 'waiting', fingerprint }), this.waitMs).unref?.());
     const result = await Promise.race([answered, failedEverywhere.then((r) => r ?? answered), timeout]);
     if (!result.ok && this._joins.get(join.pubkey) === join) this._finish(join, result);
+    if (known) {
+      if (!result.ok) this.logger.warn?.(`[vortexia] join: ${envName} is already trusted here, but did not take the code: ${result.error}`);
+      return { ok: true, envName, state: 'paired', fingerprint };
+    }
     return { fingerprint, ...result };
   }
 
@@ -114,7 +121,14 @@ export class MachineJoiner {
         this.logger.warn?.(`[vortexia] join: an answer from ${join.envName}'s key names another machine (${payload.homeEnvName}) — ignored`);
         return true;
       }
-      this.friends.add({ envName: join.envName, pubkey: join.pubkey, role: 'env', label: join.label, ...(join.rules ? { rules: join.rules } : {}) });
+      const conflict = this.friends.nameConflict(join.envName, join.pubkey); // paired by other means while we waited
+      if (conflict) {
+        this._finish(join, { ok: false, envName: join.envName, error: conflict }, { type: 'join-failed', envName: join.envName, error: conflict });
+        return true;
+      }
+      // A known friend was updated when the code was used; a late answer
+      // must not undo what was changed here since.
+      if (!join.known) this.friends.add({ envName: join.envName, pubkey: join.pubkey, role: 'env', label: join.label, ...(join.rules ? { rules: join.rules, rulesMode: join.rulesMode } : {}) });
       this.logger.info?.(`[vortexia] joined ${join.envName}: it is now a trusted machine`);
       this._finish(join, { ok: true, envName: join.envName, state: 'paired' }, { type: 'joined', envName: join.envName });
       return true;

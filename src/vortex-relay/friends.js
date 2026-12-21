@@ -41,6 +41,12 @@ export function normalizeRules(rules) {
   return out;
 }
 
+/** How new rules meet the ones a friend already has: 'replace' (the default) or 'merge'. */
+export function checkRulesMode(mode = 'replace') {
+  if (mode !== 'replace' && mode !== 'merge') throw new Error('rulesMode must be "merge" or "replace"');
+  return mode;
+}
+
 /** Do `rules` let this machine's `local` and the friend's `remote` exchange messages? */
 export function rulesAllow(rules, local, remote) {
   return (rules ?? OPEN_RULES).some((r) => (r.local === '*' || r.local === local) && (r.remote === '*' || r.remote === remote));
@@ -147,6 +153,13 @@ export class FriendsStore {
     return this.active().find((f) => f.pubkey === pk) ?? null;
   }
 
+  /** Why a code can't pair `pubkey` as `envName`, or null: it never changes the key of a name already trusted. */
+  nameConflict(envName, pubkey) {
+    const f = this.get(envName);
+    return f && !f.revokedAt && f.pubkey !== String(pubkey).toLowerCase()
+      ? `"${envName}" is already paired with another key; remove it first` : null;
+  }
+
   activePubkeys() {
     return [...new Set(this.active().map((f) => f.pubkey))];
   }
@@ -155,8 +168,11 @@ export class FriendsStore {
    * Add a friend, or re-pair one (a new pubkey or role for the same envName
    * replaces it and clears any revocation). Throws on invalid input or when
    * the pubkey already belongs to a different active friend.
+   * With rulesMode 'merge', `rules` are added to those of the same machine
+   * (same key, not revoked) instead of replacing them.
    */
-  add({ envName, pubkey, role = 'env', label, rules }) {
+  add({ envName, pubkey, role = 'env', label, rules, rulesMode }) {
+    const mode = checkRulesMode(rulesMode);
     if (!envName || /[\s/@,:#+]/.test(envName)) throw new Error(`invalid envName "${envName}"`);
     const pk = String(pubkey || '').toLowerCase();
     if (!HEX_PUBKEY.test(pk)) throw new Error('pubkey must be 64 hex characters (x-only secp256k1)');
@@ -166,7 +182,10 @@ export class FriendsStore {
     this._reload();
     // Re-pairing the same machine keeps the rules it had, unless new ones come with it.
     const before = this._fileFriends.find((f) => f.envName === envName && f.role === 'env');
-    const kept = rules !== undefined ? normalizeRules(rules) : before?.rules;
+    const current = this.get(envName); // seeds too
+    const same = current && !current.revokedAt && current.role === 'env' && current.pubkey === pk;
+    const kept = rules === undefined ? before?.rules
+      : normalizeRules(mode === 'merge' && same ? [...(current.rules ?? OPEN_RULES), ...normalizeRules(rules)] : rules);
     const friend = { envName, pubkey: pk, role, label: label || envName, addedAt: this.now(), revokedAt: null, ...(role === 'env' && kept ? { rules: kept } : {}) };
     this._write([...this._fileFriends.filter((f) => f.envName !== envName), friend]);
     return friend;
@@ -183,12 +202,14 @@ export class FriendsStore {
     return revoked;
   }
 
-  /** Replace an env friend's rules (file entry or seed). Returns the friend, or null if unknown. */
-  setRules(envName, rules) {
-    const clean = normalizeRules(rules);
+  /** Replace an env friend's rules, or add to them with mode 'merge' (file entry or seed). Returns the friend, or null if unknown. */
+  setRules(envName, rules, mode) {
+    const merge = checkRulesMode(mode) === 'merge';
+    let clean = normalizeRules(rules);
     const current = this.get(envName);
     if (!current) return null;
     if (current.role !== 'env') throw new Error(`rules are for machines; ${envName} is a ${current.role}`);
+    if (merge) clean = normalizeRules([...(current.rules ?? OPEN_RULES), ...clean]);
     this._reload();
     const { source, ...rest } = current;
     this._write([...this._fileFriends.filter((f) => f.envName !== envName), { ...rest, rules: clean }]);
