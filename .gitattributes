@@ -1,0 +1,4 @@
+# LF everywhere, also on Windows with core.autocrlf=true. Otherwise src/index.js
+# is checked out with CRLF, `npm link` (or a global install) removes the CR from
+# its shebang line, git sees a modified file and the next `git pull` aborts.
+* text=auto eol=lf

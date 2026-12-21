@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// This file must keep LF line endings on Windows too (see .gitattributes).
 import './env.js'; // must load first — see env.js's doc comment
 import fs from 'node:fs';
 import path from 'node:path';
