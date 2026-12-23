@@ -10,7 +10,7 @@ import { logger, capStdioLogs } from './logger.js';
 import { startLoopWatchdog } from './watchdog.js';
 import { VortexiaClient, dropMailbox } from './client.js';
 import { VortexRelayBridge } from './vortex-relay/bridge.js';
-import { GistRelay, NostrRelay, MultiRelay, nostrRelaysFromEnv } from './vortex-relay/relay.js';
+import { NostrRelay, nostrRelaysFromEnv } from './vortex-relay/relay.js';
 import { discoverLocalRoster } from './vortex-relay/localRoster.js';
 import { LanDiscovery } from './vortex-relay/lanDiscovery.js';
 import { FriendsStore, parsePeersEnv, FRIENDS_TOPIC, formatFriendCode, parseFriendCode, FRIEND_CODE_PREFIX } from './vortex-relay/friends.js';
@@ -99,23 +99,16 @@ function readPortFile() {
 
 /**
  * vortex-relay is opt-in: only starts if VORTEXIA_ENV_NAME and at least one
- * transport is configured (VORTEXIA_GIST_ID and/or
- * VORTEXIA_NOSTR_SECRET_KEY). An instance with neither (the common case —
- * a single-Mac society) runs exactly as before. See docs/vortex-relay-poc.md
- * for how to provision a Gist/token or a Nostr key, and
+ * VORTEXIA_NOSTR_SECRET_KEY are set. An instance without them (a
+ * single-Mac society) runs exactly as before. Set
  * VORTEXIA_RELAY_ENV_NAMES (comma-separated) to list every
  * environment expected to publish to the shared directory — this
  * environment's own name is added automatically if omitted.
  *
- * When more than one transport is configured, they're combined via
- * MultiRelay (see relay.js): per-message writes chain in priority order
- * (cheapest/most-reliable first, Gist last) with automatic fallback and a
- * circuit breaker, reads merge whatever every live transport has, and one
- * transport being down/rate-limited doesn't block the other.
  * VORTEXIA_NOSTR_SECRET_KEY is hex-encoded (see nostr-tools
  * generateSecretKey/bytesToHex) — it's this environment's own signing
- * identity, not a shared secret like the Gist token; losing it only lets
- * someone impersonate THIS environment's writes.
+ * identity; losing it only lets someone impersonate THIS environment's
+ * writes. (A GitHub Gist transport existed until 2026-12-23; nobody used it.)
  */
 /**
  * Opt-out (VORTEXIA_LAN_DISCOVERY=0), not opt-in: a failure anywhere here
@@ -142,14 +135,14 @@ async function startLanDiscovery(bridge, { envName, mqttPort, wsPort }) {
 
 async function startVortexRelay(mqttPort, wsPort, wsServer = null) {
   const envName = process.env.VORTEXIA_ENV_NAME;
-  const gistId = process.env.VORTEXIA_GIST_ID;
   const nostrSecretHex = process.env.VORTEXIA_NOSTR_SECRET_KEY;
   if (!envName) {
     logger.info('[vortexia] vortex-relay disabled: VORTEXIA_ENV_NAME is not set (single-Mac mode, no cross-machine messaging)');
     return null;
   }
-  if (!gistId && !nostrSecretHex) {
-    logger.warn('[vortexia] vortex-relay disabled: VORTEXIA_ENV_NAME is set but no transport is configured (need VORTEXIA_GIST_ID and/or VORTEXIA_NOSTR_SECRET_KEY) — see vortexia.env.example');
+  if (process.env.VORTEXIA_GIST_ID) logger.warn('[vortexia] VORTEXIA_GIST_ID is ignored: the Gist transport was removed (Nostr and the LAN carry everything)');
+  if (!nostrSecretHex) {
+    logger.warn('[vortexia] vortex-relay disabled: VORTEXIA_ENV_NAME is set but VORTEXIA_NOSTR_SECRET_KEY is not — see vortexia.env.example');
     return null;
   }
 
@@ -162,38 +155,25 @@ async function startVortexRelay(mqttPort, wsPort, wsServer = null) {
   const envFriends = openFriendsStore();
   const envNames = () => [...new Set([...configuredEnvNames, ...envFriends.active().filter((f) => f.role === 'env').map((f) => f.envName)])];
 
-  // Order here is MultiRelay's chain priority for appendMessage (see
-  // relay.js) — cheapest/most-reliable first. Nostr has no shared-token
-  // rate limit and no read-modify-write race; Gist does (100/hour
-  // gist_update, shared across every writer on the token), so it goes
-  // last, tried only once Nostr's circuit is actually open or missing.
-  const transports = [];
-  let nostrRelay = null;
-  if (nostrSecretHex) {
-    // Trust comes from the friends store (data/friends.json), seeded by
-    // VORTEXIA_NOSTR_PEERS ("envName:pubkeyHex,…") for pairings made by
-    // hand before it existed — see friends.js and docs/adr/0001-device-pairing.md.
-    // VORTEXIA_NOSTR_ENCRYPT=1: write NIP-44 encrypted events (reads
-    // always accept both) — switch it on only once every peer runs a
-    // vortexia that reads them.
-    const encrypt = /^(1|true|yes)$/i.test(process.env.VORTEXIA_NOSTR_ENCRYPT || '');
-    nostrRelay = new NostrRelay({ secretKey: Buffer.from(nostrSecretHex, 'hex'), friends: openFriendsStore(), encrypt, envName, relays: nostrRelaysFromEnv() });
-    transports.push(nostrRelay);
-  }
-  if (gistId) transports.push(new GistRelay({ gistId, token: process.env.VORTEXIA_GIST_TOKEN }));
-  const relay = transports.length > 1 ? new MultiRelay(transports) : transports[0];
-  if (nostrRelay) {
-    logger.info(`[vortexia] Nostr identity pubkey (share this for peers to trust ${envName}): ${await nostrRelay.publicKeyHex()}`);
-    logger.info(`[vortexia] Nostr relays: ${nostrRelay.relayUrls.join(', ')}`);
-    logger.info(`[vortexia] Nostr writes are ${nostrRelay.encrypt ? 'NIP-44 encrypted' : 'PLAINTEXT (set VORTEXIA_NOSTR_ENCRYPT=1 once every peer reads encrypted)'}; reads accept both`);
-  }
+  // Trust comes from the friends store (data/friends.json), seeded by
+  // VORTEXIA_NOSTR_PEERS ("envName:pubkeyHex,…") for pairings made by
+  // hand before it existed — see friends.js and docs/adr/0001-device-pairing.md.
+  // VORTEXIA_NOSTR_ENCRYPT=1: write NIP-44 encrypted events (reads
+  // always accept both) — switch it on only once every peer runs a
+  // vortexia that reads them.
+  const encrypt = /^(1|true|yes)$/i.test(process.env.VORTEXIA_NOSTR_ENCRYPT || '');
+  const nostrRelay = new NostrRelay({ secretKey: Buffer.from(nostrSecretHex, 'hex'), friends: openFriendsStore(), encrypt, envName, relays: nostrRelaysFromEnv() });
+  const relay = nostrRelay;
+  logger.info(`[vortexia] Nostr identity pubkey (share this for peers to trust ${envName}): ${await nostrRelay.publicKeyHex()}`);
+  logger.info(`[vortexia] Nostr relays: ${nostrRelay.relayUrls.join(', ')}`);
+  logger.info(`[vortexia] Nostr writes are ${nostrRelay.encrypt ? 'NIP-44 encrypted' : 'PLAINTEXT (set VORTEXIA_NOSTR_ENCRYPT=1 once every peer reads encrypted)'}; reads accept both`);
   // The gateway is the one consumer of `<env>-gateway`'s inbox: connect
   // as its mailbox session so an intent published in the moments before
   // it was up (the broker accepts publishes as soon as it binds) is
   // queued and handled, not dropped.
   const gateway = new VortexiaClient({ port: mqttPort });
   // Sign in to LAN peers' brokers as their friend (ADR 0001 §5) — needs our Nostr key.
-  const directCredentialsFor = nostrSecretHex ? (peerEnv) => buildBrokerCredentials(Buffer.from(nostrSecretHex, 'hex'), peerEnv) : null;
+  const directCredentialsFor = (peerEnv) => buildBrokerCredentials(Buffer.from(nostrSecretHex, 'hex'), peerEnv);
   // When this machine joined: its first paired environment (seeds carry no date).
   const enrolledAt = Math.min(...envFriends.list().filter((f) => f.role === 'env' && f.addedAt).map((f) => f.addedAt));
   const dataFile = (name) => path.join(defaultDataDir(), name);
@@ -253,10 +233,8 @@ async function startVortexRelay(mqttPort, wsPort, wsServer = null) {
     if (fresh.length || !roster.length) roster = fresh;
     return roster;
   };
-  // See bridge.js's startDirectorySync doc comment: publish (a Gist write)
-  // hits GitHub's 100/hour gist_update secondary limit shared across every
-  // environment using the same token, so it stays well below that; sync
-  // (a read) doesn't share that budget and can run far more often.
+  // See bridge.js's startDirectorySync doc comment: publish (a relay
+  // write) runs rarely, sync (a read) far more often.
   bridge.startDirectorySync(rosterSource, { publishIntervalMs: 300000, syncIntervalMs: 15000 });
   bridge.startPolling(1000);
   const lan = await startLanDiscovery(bridge, { envName, mqttPort, wsPort });

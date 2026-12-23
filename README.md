@@ -137,11 +137,10 @@ convention in `docs/vxia-scope-ladder.md` — this is the piece a consumer's
 Two or more environments (possibly on different machines) can join into
 one logical network with no shared broker, routing messages by matching
 intent against agents' scope descriptors instead of a named recipient —
-see [docs/vortex-relay-poc.md](./docs/vortex-relay-poc.md) for how to run it,
-including across a real Mac/Windows pair over a shared GitHub Gist.
-Requires Node ≥18 (uses the global `fetch`) — no native/platform-specific
-dependencies, so the same `scripts/vortex-relay-demo.js` runs unmodified on
-macOS, Linux, or Windows.
+see [PROTOCOL.md](./PROTOCOL.md) ("Messages between machines") for how it
+works today: LAN first, Nostr relays otherwise.
+[docs/vortex-relay-poc.md](./docs/vortex-relay-poc.md) is the original proof
+of concept, kept for history.
 
 ## Tests
 

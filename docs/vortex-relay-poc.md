@@ -1,5 +1,10 @@
 # vortex-relay PoC: joining two (or more) vortexia queues over the internet
 
+> **History.** This is the original proof of concept. Its GitHub Gist
+> transport and `scripts/vortex-relay-demo.js` were removed on 2026-12-23:
+> nobody had it configured. Today vortex-relay goes over the LAN and Nostr
+> relays; see PROTOCOL.md, "Messages between machines".
+
 Proof of concept for docs/future-las-agent-scope-router.md sections 1b and
 4: routing a message with no named recipient, by matching it against known
 agents' scope descriptors, across environments that don't share a broker —

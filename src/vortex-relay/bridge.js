@@ -720,7 +720,8 @@ export class VortexRelayBridge {
    * Periodically republish this env's roster and refresh the merged
    * directory. Publish and sync are independent, deliberately:
    *
-   *  - Different budgets: a GistRelay write hits GitHub's separate
+   *  - Different budgets (learned with the Gist transport, removed
+   *    2026-12-23): a Gist write hit GitHub's separate
    *    "gist_update" secondary rate limit (100/hour, TOTAL across every
    *    writer sharing that token — not per-process), while a read doesn't.
    *    Chaining publish -> sync meant one rate-limited write silently

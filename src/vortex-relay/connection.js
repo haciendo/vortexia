@@ -1,5 +1,5 @@
 // Connection: the umbrella abstraction for "how one vortex-relay bridge
-// reaches a given peer environment." The relay (relay.js: GistRelay,
+// reaches a given peer environment." The relay (relay.js:
 // NostrRelay, MultiRelay) is ONE Connection type — always reachable,
 // always the slowest, rate-limited. A DirectTransport (directTransport.js:
 // same-LAN today, a wired/BLE peer later) is another — fast and free once
@@ -9,7 +9,7 @@
 // ConnectionRouter picks the cheapest/fastest AVAILABLE Connection for a
 // given peer environment and falls back down the list on failure — the
 // same circuit-breaker shape MultiRelay already uses to fall back across
-// Gist/Nostr, generalized one level up so it works across connection
+// several relays, generalized one level up so it works across connection
 // KINDS, not just within the relay kind. A Connection only ever sees an
 // envName and a routed-message shape — nothing about scope text or the
 // physical id (envName+agentName) lives here (that stays in directory.js/
@@ -98,7 +98,7 @@ export class RelayConnection {
     this.outboxFileFor = outboxFileFor;
   }
 
-  // The guaranteed fallback — Gist/Nostr rate limits are handled a level
+  // The guaranteed fallback — relay failures are handled a level
   // down, inside MultiRelay's own circuit breaker, not here.
   isAvailable() { return true; }
 

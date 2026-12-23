@@ -315,7 +315,7 @@
       Cada Mac de la sociedad corre su propio broker MQTT <code>vortexia</code>, local.
       Los agentes solo hablan con <em>su propio</em> broker. Lo que cruza entre
       máquinas se decide por entorno destino: un <strong>relay</strong> compartido,
-      de tipo store-and-forward (archivos JSON chicos en Gist/Nostr), siempre
+      de tipo store-and-forward (archivos JSON chicos en Nostr), siempre
       funciona pero es lento; un <strong>transporte directo</strong> en vivo (hoy: misma
       LAN, encontrado por mDNS) se salta el relay por completo cuando hay uno
       conectado. Cualquiera de los dos se puede fijar (pin) — el relay es un
@@ -400,7 +400,7 @@
 
           <rect x="180" y="324" width="360" height="60" rx="10" fill="var(--surface-2)" stroke="currentColor" stroke-opacity="0.4"/>
           <text x="360" y="348" text-anchor="middle" font-family="IBM Plex Mono" font-size="12" fill="currentColor" font-weight="600">MultiRelay</text>
-          <text x="360" y="365" text-anchor="middle" font-family="IBM Plex Mono" font-size="10" fill="currentColor" fill-opacity="0.65">GitHub Gist  +  relays Nostr</text>
+          <text x="360" y="365" text-anchor="middle" font-family="IBM Plex Mono" font-size="10" fill="currentColor" fill-opacity="0.65">relays Nostr</text>
 
           <line x1="129" y1="256" x2="250" y2="324" stroke="currentColor" stroke-opacity="0.7" marker-end="url(#arrow-es)"/>
           <line x1="360" y1="324" x2="129" y2="256" stroke="currentColor" stroke-opacity="0.35" stroke-dasharray="3 3"/>
@@ -427,13 +427,13 @@
       <strong>Connection</strong> es el paraguas: mismo-máquina, un enlace directo en vivo,
       y el relay/lago son tres implementaciones de una interfaz chica —
       <code>name</code> / <code>priority</code> / <code>isAvailable()</code> /
-      <code>deliver(envName, routed)</code>. El relay (Gist, Nostr, y el propio fallback
+      <code>deliver(envName, routed)</code>. El relay (Nostr, y el propio fallback
       de <code>MultiRelay</code> entre ambos) es <strong>una</strong> Connection, no el
       sistema — es la opción siempre alcanzable, siempre la más lenta, la que se
       intenta al final. <code>ConnectionRouter</code> ordena las Connections que aplican
       a un entorno par por <code>priority</code> (la más barata/rápida primero) y las
       intenta en orden, cayendo al siguiente medio si falla — la misma forma de
-      circuit breaker que ya usaba <code>MultiRelay</code> entre Gist/Nostr, generalizada
+      circuit breaker que ya usaba <code>MultiRelay</code> entre Nostr, generalizada
       un nivel más arriba para que funcione entre <em>tipos</em> de conexión, no solo
       dentro del tipo relay.
     </p>
@@ -460,7 +460,7 @@
         <h4>El lago — siempre está</h4>
         <ul>
           <li><span class="k">cuándo</span> siempre — el fallback garantizado</li>
-          <li><span class="k">hoy</span> envuelve MultiRelay (Gist + Nostr)</li>
+          <li><span class="k">hoy</span> envuelve NostrRelay</li>
         </ul>
       </div>
     </div>
@@ -660,12 +660,12 @@
       <dt>entrada de directorio</dt><dd>{ envName, agentName, scopeText }</dd>
       <dt>archivo de directorio</dt><dd>directory-&lt;env&gt;.json → { envName, agents: [{ agentName, scopeText }], updatedAt }</dd>
       <dt>archivo de outbox</dt><dd>inbox-&lt;env&gt;.json → agrega { from, text, agentNames, routedFrom, ts }</dd>
-      <dt>etiqueta de transporte</dt><dd>campo <code>transport</code> de la entrega: "local" · nombre del relay ("gist", "nostr", "multi") · nombre del DirectTransport ("lan-direct")</dd>
+      <dt>etiqueta de transporte</dt><dd>campo <code>transport</code> de la entrega: "local" · nombre del relay ("nostr") · nombre del DirectTransport ("lan-direct")</dd>
     </dl>
   </section>
 
   <footer>
-    vortexia · ~/Development/vortexia · módulo vortex-relay — relay (Gist/Nostr) + transporte directo LAN
+    vortexia · ~/Development/vortexia · módulo vortex-relay — relay (Nostr) + transporte directo LAN
   </footer>
 
 </div>

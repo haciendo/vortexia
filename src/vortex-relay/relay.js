@@ -1,7 +1,7 @@
 // Relay abstraction for vortex-relay: "a shared external mailbox two
 // vortexia garantes both read/write to, that isn't either of their own
 // MQTT brokers." Every implementation exposes the same two operations —
-// VortexRelayBridge (bridge.js) only depends on this shape, not on Gists
+// VortexRelayBridge (bridge.js) only depends on this shape, not on Nostr
 // specifically, so the transport can be swapped later (see
 // docs/future-las-agent-scope-router.md section 4, cross-machine
 // vortex-relay) without touching routing logic. See also MultiRelay below,
@@ -10,7 +10,7 @@
 // Each environment owns exactly one file (its "inbox from vortex-relay")
 // and is the ONLY writer to it — every other environment only reads it.
 // That sidesteps the read-modify-write race a shared multi-writer file
-// would have (see GistRelay.appendMessage).
+// would have (a shared-file relay, Gist, did; removed 2026-12-23).
 import { nostrWebSocket } from './nostrWebSocket.js';
 
 /**
@@ -35,7 +35,7 @@ export class InMemoryRelay {
   async readFile(filename) {
     const value = this.files.get(filename);
     if (value === undefined) return [];
-    // Mirror GistRelay.readFile: return whatever shape was written
+    // Return whatever shape was written
     // (an append-log array, or an object like a directory snapshot),
     // not force-cast to an array.
     return Array.isArray(value) ? [...value] : value;
@@ -53,100 +53,6 @@ export class InMemoryRelay {
   // writer per file" rule as appendMessage sidesteps a race here too.
   async writeFile(filename, data) {
     this.files.set(filename, data);
-    return data;
-  }
-}
-
-/**
- * Real relay backed by a GitHub Gist — the actual "internet in the
- * middle" for the live, cross-machine version of this PoC. Reads work
- * unauthenticated (fine for a public gist); writes need a token with the
- * `gist` scope. See docs/vortex-relay-poc.md for how to set one up and run
- * this for real between two machines.
- */
-export class GistRelay {
-  name = 'gist';
-
-  constructor({ gistId, token, apiUrl = 'https://api.github.com', fetchImpl = fetch }) {
-    if (!gistId) throw new Error('GistRelay requires a gistId');
-    this.gistId = gistId;
-    this.token = token;
-    this.apiUrl = apiUrl;
-    this.fetchImpl = fetchImpl;
-    // Per-filename write queue — appendMessage is read-then-append-then-
-    // writeFile, so two calls for the SAME file racing (e.g. a poll retry
-    // and a fresh send landing close together) would each read the same
-    // stale snapshot and the later PATCH would silently clobber the
-    // earlier one's append. Chaining onto this queue serializes writes to
-    // a given file within this process, closing that race; it does not
-    // protect against a second process writing the same file, but the
-    // one-writer-per-file invariant above already rules that out.
-    this._writeQueues = new Map();
-  }
-
-  _headers(extra = {}) {
-    const headers = { accept: 'application/vnd.github+json', ...extra };
-    if (this.token) headers.authorization = `Bearer ${this.token}`;
-    return headers;
-  }
-
-  async _getGist() {
-    const res = await this.fetchImpl(`${this.apiUrl}/gists/${this.gistId}`, { headers: this._headers() });
-    if (!res.ok) throw new Error(`GistRelay: read failed with ${res.status}`);
-    return res.json();
-  }
-
-  async readFile(filename) {
-    const gist = await this._getGist();
-    const file = gist.files?.[filename];
-    if (!file) return [];
-    // Gist API truncates file content over ~1MB; for a message log that
-    // large this PoC's read-everything-every-poll approach has bigger
-    // problems anyway, but fetch the untruncated raw content if it happens.
-    const content = file.truncated ? await (await this.fetchImpl(file.raw_url)).text() : file.content;
-    return content?.trim() ? JSON.parse(content) : [];
-  }
-
-  async appendMessage(filename, message) {
-    if (!this.token) throw new Error('GistRelay: appendMessage requires a token with the gist scope');
-    // Chain onto whatever's already pending for this file so the read and
-    // its matching write happen atomically with respect to each other —
-    // see _writeQueues doc above. The queue itself must never stay
-    // rejected (a failed append shouldn't wedge every later one for the
-    // same file), so it always swallows the settled result; the real
-    // outcome is returned to THIS caller via `result`.
-    const prior = this._writeQueues.get(filename) ?? Promise.resolve();
-    const result = prior.then(
-      () => this._appendMessageNow(filename, message),
-      () => this._appendMessageNow(filename, message),
-    );
-    this._writeQueues.set(filename, result.then(() => {}, () => {}));
-    return result;
-  }
-
-  async _appendMessageNow(filename, message) {
-    const current = await this.readFile(filename).catch(() => []);
-    current.push(message);
-    const res = await this.fetchImpl(`${this.apiUrl}/gists/${this.gistId}`, {
-      method: 'PATCH',
-      headers: this._headers({ 'content-type': 'application/json' }),
-      body: JSON.stringify({ files: { [filename]: { content: JSON.stringify(current, null, 2) } } }),
-    });
-    if (!res.ok) throw new Error(`GistRelay: write failed with ${res.status}`);
-    return current;
-  }
-
-  // Full-replace write — no read-modify-write, so no race to sidestep as
-  // long as each file still has exactly one writer (true for a per-env
-  // directory snapshot: only that env ever writes its own file).
-  async writeFile(filename, data) {
-    if (!this.token) throw new Error('GistRelay: writeFile requires a token with the gist scope');
-    const res = await this.fetchImpl(`${this.apiUrl}/gists/${this.gistId}`, {
-      method: 'PATCH',
-      headers: this._headers({ 'content-type': 'application/json' }),
-      body: JSON.stringify({ files: { [filename]: { content: JSON.stringify(data, null, 2) } } }),
-    });
-    if (!res.ok) throw new Error(`GistRelay: write failed with ${res.status}`);
     return data;
   }
 }

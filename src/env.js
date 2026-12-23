@@ -2,7 +2,7 @@
 // before anything else in the module graph reads it. Needed because launchd
 // LaunchAgents don't inherit a shell's exported env vars — install-service.sh
 // generates a plist with no EnvironmentVariables key, so vortex-relay's
-// VORTEXIA_ENV_NAME/VORTEXIA_GIST_ID/VORTEXIA_NOSTR_SECRET_KEY (previously
+// VORTEXIA_ENV_NAME/VORTEXIA_NOSTR_SECRET_KEY (previously
 // only ever `export`ed by hand in a Claude Code terminal) silently vanished
 // every time the unmanaged process was handed off to the service — see
 // scripts/install-service.sh's "stop the unmanaged instance" step.
